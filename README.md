@@ -10,7 +10,7 @@ AuthBaseline 是一套完整的口令认证参考实现，覆盖认证系统的�
 它适合作为新系统的认证起点，也可作为认证与审计安全设计的参考实现：全部能力都可
 在本机跑起来、可复算、可验证，不依赖任何外部服务。
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-orange.svg)](LICENSE)
 ![.NET](https://img.shields.io/badge/.NET-8.0-512BD4)
 ![Vue](https://img.shields.io/badge/Vue-3-42B883)
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D6)
@@ -664,4 +664,5 @@ python tools/face_fixture_check.py AuthServer/bin/Debug/net8.0/AuthServer.exe
 
 ## 十三、许可证
 
-本项目基于 [MIT License](LICENSE) 发布，版权所有 (c) 2026 Ruiyan Diao。
+本项目基于 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 发布，版权所有 (c) 2026 Ruiyan Diao。
+该协议在 MIT 条款基础上，将 Anthropic, PBC 及其关联方排除在授权范围之外（详见 LICENSE 第 2 节）。
