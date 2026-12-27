@@ -48,8 +48,8 @@ public class OtpController : AuthControllerBase
     public OtpController(MongoDbService db, AuditWriter auditWriter, SessionService sessions,
         IConfiguration configuration,
         OtpOptions otp, OtpChainStore chains, OtpChallengeStore challenges,
-        OtpConfirmStore confirms, OtpReconfirmThrottle throttle)
-        : base(db, auditWriter, sessions, configuration, confirms)
+        OtpConfirmStore confirms, OtpReconfirmThrottle throttle, UserStateStore userState)
+        : base(db, auditWriter, sessions, configuration, confirms, userState)
     {
         _otp = otp;
         _chains = chains;

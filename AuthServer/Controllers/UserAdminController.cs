@@ -43,8 +43,8 @@ public class UserAdminController : AuthControllerBase
     public UserAdminController(MongoDbService db, AuditWriter auditWriter, SessionService sessions,
         IConfiguration configuration, FaceTemplateStore faceTemplates,
         FaceIdTemplateStore faceIdTemplates, IEnumerable<IUserDataPurger> purgers,
-        OtpConfirmStore confirms, OtpChainStore chains)
-        : base(db, auditWriter, sessions, configuration, confirms)
+        OtpConfirmStore confirms, OtpChainStore chains, UserStateStore userState)
+        : base(db, auditWriter, sessions, configuration, confirms, userState)
     {
         _faceTemplates = faceTemplates;
         _faceIdTemplates = faceIdTemplates;
@@ -61,37 +61,47 @@ public class UserAdminController : AuthControllerBase
         if (deny != null) return deny;
         var requestLog = new { req.Username };
 
-        var user = await _db.Users.Find(u => u.Username == Norm(req.Username)).FirstOrDefaultAsync();
-        if (user == null)
+        // 条件写（仅当库里仍为 Pending）未命中 → 重读按最新状态响应：
+        // 并发下被先批过 / 被冻结 / 被注销，都不会拿旧快照把状态写回去。
+        for (var attempt = 0; attempt < 2; attempt++)
         {
-            var missing = new ApiResponse { Success = false, Code = BusinessCode.NotFound, Message = "用户不存在" };
-            await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.Approve, "N/A", requestLog, missing, "N/A",
-                Norm(req.Username), AuditResult.Failed, AuditReason.NotFound);
-            return NotFound(missing);
+            var user = await _db.Users.Find(u => u.Username == Norm(req.Username)).FirstOrDefaultAsync();
+            if (user == null)
+            {
+                var missing = new ApiResponse { Success = false, Code = BusinessCode.NotFound, Message = "用户不存在" };
+                await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.Approve, "N/A", requestLog, missing, "N/A",
+                    Norm(req.Username), AuditResult.Failed, AuditReason.NotFound);
+                return NotFound(missing);
+            }
+
+            var statusBefore = user.Status.ToString();
+            if (user.Status != UserStatus.Pending)
+            {
+                var resp = new ApiResponse { Success = false, Code = BusinessCode.NotPending, Message = "该用户不处于待审核状态" };
+                await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.Approve, statusBefore, requestLog, resp, user.Status.ToString(),
+                    user.Username, AuditResult.Failed, AuditReason.NotPending);
+                return BadRequest(resp);
+            }
+
+            var updated = await _userState.ApproveAsync(user);
+            if (updated is null) continue;
+
+            var response = new ApiResponse<UserResponse>
+            {
+                Success = true,
+                Code = BusinessCode.Ok,
+                Message = "审核通过",
+                Data = ToUserResponse(updated)
+            };
+            await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.Approve, statusBefore, requestLog, response, updated.Status.ToString(),
+                updated.Username, AuditResult.Success);
+            return Ok(response);
         }
 
-        var statusBefore = user.Status.ToString();
-        if (user.Status != UserStatus.Pending)
-        {
-            var resp = new ApiResponse { Success = false, Code = BusinessCode.NotPending, Message = "该用户不处于待审核状态" };
-            await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.Approve, statusBefore, requestLog, resp, user.Status.ToString(),
-                user.Username, AuditResult.Failed, AuditReason.NotPending);
-            return BadRequest(resp);
-        }
-
-        user.Status = UserStatus.Enabled;
-        await _db.Users.ReplaceOneAsync(u => u.Id == user.Id, user);
-
-        var response = new ApiResponse<UserResponse>
-        {
-            Success = true,
-            Code = BusinessCode.Ok,
-            Message = "审核通过",
-            Data = ToUserResponse(user)
-        };
-        await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.Approve, statusBefore, requestLog, response, user.Status.ToString(),
-            user.Username, AuditResult.Success);
-        return Ok(response);
+        var conflict = new ApiResponse { Success = false, Code = BusinessCode.NotPending, Message = "该用户状态刚被其它操作修改，请刷新后重试" };
+        await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.Approve, "N/A", requestLog, conflict, "N/A",
+            Norm(req.Username), AuditResult.Failed, AuditReason.NotPending);
+        return Conflict(conflict);
     }
 
     /* ==================== 管理员：解锁 / 解除冻结 ==================== */
@@ -119,82 +129,88 @@ public class UserAdminController : AuthControllerBase
         if (deny != null) return deny;
         var requestLog = new { req.Username };
 
-        var user = await _db.Users.Find(u => u.Username == Norm(req.Username)).FirstOrDefaultAsync();
-        if (user == null)
+        // 状态迁移是条件写（CAS）：解开锁定要求"仍是同一把锁"，解冻要求"仍为 Disabled"。
+        // 条件不命中说明状态被并发改动（已被自动解开、又被锁了一轮、刚被冻结…），
+        // 必须重读后按最新状态重新分流 —— 状态闸门与权限判定都在循环内重跑。
+        for (var attempt = 0; attempt < 4; attempt++)
         {
-            var missing = new ApiResponse { Success = false, Code = BusinessCode.NotFound, Message = "用户不存在" };
-            await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.Unlock, "N/A", requestLog, missing, "N/A",
-                Norm(req.Username), AuditResult.Failed, AuditReason.NotFound);
-            return NotFound(missing);
-        }
-
-        var statusBefore = user.Status.ToString();
-
-        // 分流一：口令连错造成的锁定
-        if (user.Status == UserStatus.Locked)
-        {
-            user.Status = UserStatus.Enabled;
-            ResetFailedAttempts(user);
-            await _db.Users.ReplaceOneAsync(u => u.Id == user.Id, user);
-
-            var okResp = new ApiResponse<UserResponse>
+            var user = await _db.Users.Find(u => u.Username == Norm(req.Username)).FirstOrDefaultAsync();
+            if (user == null)
             {
-                Success = true,
-                Code = BusinessCode.Ok,
-                Message = "账号已解锁",
-                Data = ToUserResponse(user)
-            };
-            await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.Unlock, statusBefore, requestLog, okResp, user.Status.ToString(),
-                user.Username, AuditResult.Success);
-            return Ok(okResp);
-        }
-
-        // 分流二：沉睡治理冻结（Disabled）。
-        // 处置范围同样过 CanBeManagedBy —— 解冻是"让一个账号重新能登录"，
-        // 与冻结是一体两面的权限，不能一边受限一边放开。
-        if (user.Status == UserStatus.Disabled)
-        {
-            if (!UserRoles.CanBeManagedBy(admin!, user))
-            {
-                var isSelf = UserRoles.IsSameAccount(admin!, user);
-                var deniedResp = new ApiResponse
-                {
-                    Success = false,
-                    Code = BusinessCode.ForbiddenTarget,
-                    Message = isSelf
-                        ? "不能解除自己账号的冻结。"
-                        : $"当前身份「{UserRoles.Label(admin!.Role)}」不能解除"
-                            + $"「{UserRoles.Label(user.Role)}」账号的冻结。"
-                };
-                await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantRestore, statusBefore,
-                    requestLog, deniedResp, statusBefore, user.Username, AuditResult.Failed, AuditReason.ForbiddenTarget);
-                return BadRequest(deniedResp);
+                var missing = new ApiResponse { Success = false, Code = BusinessCode.NotFound, Message = "用户不存在" };
+                await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.Unlock, "N/A", requestLog, missing, "N/A",
+                    Norm(req.Username), AuditResult.Failed, AuditReason.NotFound);
+                return NotFound(missing);
             }
 
-            user.Status = UserStatus.Enabled;
-            // 冻结期间的"停用起点"清掉：账号已恢复，留着它会让人误以为还有效。
-            user.DormantFrozenAt = null;
-            // 顺带清空可能残留的锁定与失败计数，避免"解冻后立刻发现自己被锁着"。
-            ResetFailedAttempts(user);
-            await _db.Users.ReplaceOneAsync(u => u.Id == user.Id, user);
+            var statusBefore = user.Status.ToString();
 
-            var restored = new ApiResponse<UserResponse>
+            // 分流一：口令连错造成的锁定
+            if (user.Status == UserStatus.Locked)
             {
-                Success = true,
-                Code = BusinessCode.Ok,
-                Message = "账号已解除冻结，可正常登录",
-                Data = ToUserResponse(user)
-            };
-            await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantRestore, statusBefore, requestLog,
-                restored, user.Status.ToString(), user.Username, AuditResult.Success);
-            return Ok(restored);
+                var updated = await _userState.UnlockLockedAsync(user);
+                if (updated is null) continue;
+
+                var okResp = new ApiResponse<UserResponse>
+                {
+                    Success = true,
+                    Code = BusinessCode.Ok,
+                    Message = "账号已解锁",
+                    Data = ToUserResponse(updated)
+                };
+                await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.Unlock, statusBefore, requestLog, okResp, updated.Status.ToString(),
+                    updated.Username, AuditResult.Success);
+                return Ok(okResp);
+            }
+
+            // 分流二：沉睡治理冻结（Disabled）。
+            // 处置范围同样过 CanBeManagedBy —— 解冻是"让一个账号重新能登录"，
+            // 与冻结是一体两面的权限，不能一边受限一边放开。
+            if (user.Status == UserStatus.Disabled)
+            {
+                if (!UserRoles.CanBeManagedBy(admin!, user))
+                {
+                    var isSelf = UserRoles.IsSameAccount(admin!, user);
+                    var deniedResp = new ApiResponse
+                    {
+                        Success = false,
+                        Code = BusinessCode.ForbiddenTarget,
+                        Message = isSelf
+                            ? "不能解除自己账号的冻结。"
+                            : $"当前身份「{UserRoles.Label(admin!.Role)}」不能解除"
+                                + $"「{UserRoles.Label(user.Role)}」账号的冻结。"
+                    };
+                    await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantRestore, statusBefore,
+                        requestLog, deniedResp, statusBefore, user.Username, AuditResult.Failed, AuditReason.ForbiddenTarget);
+                    return BadRequest(deniedResp);
+                }
+
+                var updated = await _userState.UnlockDisabledAsync(user);
+                if (updated is null) continue;
+
+                var restored = new ApiResponse<UserResponse>
+                {
+                    Success = true,
+                    Code = BusinessCode.Ok,
+                    Message = "账号已解除冻结，可正常登录",
+                    Data = ToUserResponse(updated)
+                };
+                await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantRestore, statusBefore, requestLog,
+                    restored, updated.Status.ToString(), updated.Username, AuditResult.Success);
+                return Ok(restored);
+            }
+
+            // 其余状态（Pending / Enabled）没有"可解除"的东西
+            var resp = new ApiResponse { Success = false, Code = BusinessCode.NotLocked, Message = "该用户未被锁定或冻结" };
+            await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.Unlock, statusBefore, requestLog, resp, user.Status.ToString(),
+                user.Username, AuditResult.Failed, AuditReason.NotLocked);
+            return BadRequest(resp);
         }
 
-        // 其余状态（Pending / Enabled）没有"可解除"的东西
-        var resp = new ApiResponse { Success = false, Code = BusinessCode.NotLocked, Message = "该用户未被锁定或冻结" };
-        await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.Unlock, statusBefore, requestLog, resp, user.Status.ToString(),
-            user.Username, AuditResult.Failed, AuditReason.NotLocked);
-        return BadRequest(resp);
+        var conflict = new ApiResponse { Success = false, Code = BusinessCode.NotLocked, Message = "账号状态刚被其它操作修改，请刷新后重试" };
+        await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.Unlock, "N/A", requestLog, conflict, "N/A",
+            Norm(req.Username), AuditResult.Failed, AuditReason.NotLocked);
+        return Conflict(conflict);
     }
 
     /* ==================== 管理员：冻结（沉睡账号治理） ==================== */
@@ -222,92 +238,108 @@ public class UserAdminController : AuthControllerBase
         var requestLog = new { req.Username, req.Reason };
 
         var username = Norm(req.Username);
-        var user = await _db.Users.Find(u => u.Username == username).FirstOrDefaultAsync();
-        if (user == null)
-        {
-            var missing = new ApiResponse { Success = false, Code = BusinessCode.NotFound, Message = "用户不存在" };
-            await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantFreeze, "N/A", requestLog, missing, "N/A",
-                username, AuditResult.Failed, AuditReason.NotFound);
-            return NotFound(missing);
-        }
 
-        var statusBefore = user.Status.ToString();
-
-        // 约束①：受保护角色一律不可冻结。先判角色再判关系 ——
-        // 这一条与"谁在操作"无关，是账号自身的性质，必须排在最前面，
-        // 免得"管理员能处置任意账号"这条更宽的规则把保护范围吞掉。
-        if (UserRoles.IsDormantProtected(user.Role))
+        // 条件写（仅当库里仍为 Enabled）未命中 → 重读重判：目标的状态 / 角色可能
+        // 刚被并发改动，受保护角色与 CanBeManagedBy 两道闸门必须基于最新快照重跑。
+        for (var attempt = 0; attempt < 4; attempt++)
         {
-            var protectedResp = new ApiResponse
+            var user = await _db.Users.Find(u => u.Username == username).FirstOrDefaultAsync();
+            if (user == null)
             {
-                Success = false,
-                Code = BusinessCode.DormantProtectedRole,
-                Message = $"「{UserRoles.Label(user.Role)}」属于管理角色，不参与沉睡账号冻结。"
+                var missing = new ApiResponse { Success = false, Code = BusinessCode.NotFound, Message = "用户不存在" };
+                await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantFreeze, "N/A", requestLog, missing, "N/A",
+                    username, AuditResult.Failed, AuditReason.NotFound);
+                return NotFound(missing);
+            }
+
+            var statusBefore = user.Status.ToString();
+
+            // 约束①：受保护角色一律不可冻结。先判角色再判关系 ——
+            // 这一条与"谁在操作"无关，是账号自身的性质，必须排在最前面，
+            // 免得"管理员能处置任意账号"这条更宽的规则把保护范围吞掉。
+            if (UserRoles.IsDormantProtected(user.Role))
+            {
+                var protectedResp = new ApiResponse
+                {
+                    Success = false,
+                    Code = BusinessCode.DormantProtectedRole,
+                    Message = $"「{UserRoles.Label(user.Role)}」属于管理角色，不参与沉睡账号冻结。"
+                };
+                await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantFreeze, statusBefore, requestLog,
+                    protectedResp, statusBefore, user.Username, AuditResult.Failed, AuditReason.DormantProtectedRole);
+                return BadRequest(protectedResp);
+            }
+
+            // 约束②：与注销同一套授权（含自我豁免）
+            if (!UserRoles.CanBeManagedBy(admin!, user))
+            {
+                var isSelf = UserRoles.IsSameAccount(admin!, user);
+                var deniedResp = new ApiResponse
+                {
+                    Success = false,
+                    Code = BusinessCode.ForbiddenTarget,
+                    Message = isSelf
+                        ? "不能冻结自己的账号。"
+                        : $"当前身份「{UserRoles.Label(admin!.Role)}」不能冻结"
+                            + $"「{UserRoles.Label(user.Role)}」账号。"
+                };
+                await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantFreeze, statusBefore, requestLog,
+                    deniedResp, statusBefore, user.Username, AuditResult.Failed, AuditReason.ForbiddenTarget);
+                return BadRequest(deniedResp);
+            }
+
+            // 已经是冻结态就没必要再来一次 —— 重复冻结只会往审计里灌噪声
+            if (user.Status == UserStatus.Disabled)
+            {
+                var already = new ApiResponse { Success = false, Code = BusinessCode.AlreadyFrozen, Message = "该账号已被冻结" };
+                await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantFreeze, statusBefore, requestLog,
+                    already, statusBefore, user.Username, AuditResult.Failed, AuditReason.NotFrozen);
+                return BadRequest(already);
+            }
+
+            if (user.Status != UserStatus.Enabled)
+            {
+                var wrongState = new ApiResponse
+                {
+                    Success = false,
+                    Code = BusinessCode.AccountNotEnabled,
+                    Message = "只有启用中的账号才能被冻结"
+                };
+                await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantFreeze, statusBefore, requestLog,
+                    wrongState, statusBefore, user.Username, AuditResult.Failed, AuditReason.AccountNotEnabled);
+                return BadRequest(wrongState);
+            }
+
+            // 冻结 = 条件写 Status→Disabled 并记下冻结时刻（只动这两个字段）
+            var updated = await _userState.FreezeAsync(user, DateTime.UtcNow);
+            if (updated is null) continue;
+
+            // 约束③：冻结后立即作废其名下全部票据。
+            // 吊销失败不阻断 —— 账号状态已经落库，登录路径会拦住下一次尝试，
+            // 退回失败反而让人以为"没冻结成功"而反复点。
+            await _sessions.RevokeAllForUserAsync(updated.Username, "账号因长期未登录被冻结");
+
+            var response = new ApiResponse<UserResponse>
+            {
+                Success = true,
+                Code = BusinessCode.Ok,
+                Message = $"已冻结账号「{updated.Username}」，可随时解除",
+                Data = ToUserResponse(updated)
             };
             await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantFreeze, statusBefore, requestLog,
-                protectedResp, statusBefore, user.Username, AuditResult.Failed, AuditReason.DormantProtectedRole);
-            return BadRequest(protectedResp);
+                response, updated.Status.ToString(), updated.Username, AuditResult.Success);
+            return Ok(response);
         }
 
-        // 约束②：与注销同一套授权（含自我豁免）
-        if (!UserRoles.CanBeManagedBy(admin!, user))
+        var conflict = new ApiResponse
         {
-            var isSelf = UserRoles.IsSameAccount(admin!, user);
-            var deniedResp = new ApiResponse
-            {
-                Success = false,
-                Code = BusinessCode.ForbiddenTarget,
-                Message = isSelf
-                    ? "不能冻结自己的账号。"
-                    : $"当前身份「{UserRoles.Label(admin!.Role)}」不能冻结"
-                        + $"「{UserRoles.Label(user.Role)}」账号。"
-            };
-            await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantFreeze, statusBefore, requestLog,
-                deniedResp, statusBefore, user.Username, AuditResult.Failed, AuditReason.ForbiddenTarget);
-            return BadRequest(deniedResp);
-        }
-
-        // 已经是冻结态就没必要再来一次 —— 重复冻结只会往审计里灌噪声
-        if (user.Status == UserStatus.Disabled)
-        {
-            var already = new ApiResponse { Success = false, Code = BusinessCode.AlreadyFrozen, Message = "该账号已被冻结" };
-            await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantFreeze, statusBefore, requestLog,
-                already, statusBefore, user.Username, AuditResult.Failed, AuditReason.NotFrozen);
-            return BadRequest(already);
-        }
-
-        if (user.Status != UserStatus.Enabled)
-        {
-            var wrongState = new ApiResponse
-            {
-                Success = false,
-                Code = BusinessCode.AccountNotEnabled,
-                Message = "只有启用中的账号才能被冻结"
-            };
-            await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantFreeze, statusBefore, requestLog,
-                wrongState, statusBefore, user.Username, AuditResult.Failed, AuditReason.AccountNotEnabled);
-            return BadRequest(wrongState);
-        }
-
-        user.Status = UserStatus.Disabled;
-        user.DormantFrozenAt = DateTime.UtcNow;
-        await _db.Users.ReplaceOneAsync(u => u.Id == user.Id, user);
-
-        // 约束③：冻结后立即作废其名下全部票据。
-        // 吊销失败不阻断 —— 账号状态已经落库，登录路径会拦住下一次尝试，
-        // 退回失败反而让人以为"没冻结成功"而反复点。
-        await _sessions.RevokeAllForUserAsync(user.Username, "账号因长期未登录被冻结");
-
-        var response = new ApiResponse<UserResponse>
-        {
-            Success = true,
-            Code = BusinessCode.Ok,
-            Message = $"已冻结账号「{user.Username}」，可随时解除",
-            Data = ToUserResponse(user)
+            Success = false,
+            Code = BusinessCode.AccountNotEnabled,
+            Message = "账号状态刚被其它操作修改，请刷新后重试"
         };
-        await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantFreeze, statusBefore, requestLog,
-            response, user.Status.ToString(), user.Username, AuditResult.Success);
-        return Ok(response);
+        await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantFreeze, "N/A", requestLog,
+            conflict, "N/A", username, AuditResult.Failed, AuditReason.AccountNotEnabled);
+        return Conflict(conflict);
     }
 
     /* ==================== 管理员：注销用户 ==================== */
@@ -787,74 +819,89 @@ public class UserAdminController : AuthControllerBase
             targetName, action, requestLog);
         if (confirmDeny != null) return confirmDeny;
 
-        var target = await _db.Users.Find(u => u.Username == targetName).FirstOrDefaultAsync();
-        if (target == null)
+        // 条件写（库里 Role 仍等于快照里的角色）未命中 → 重读重判：
+        // 目标角色可能刚被并发的另一次任免 / 注销改变，权限与同角色闸门必须重跑。
+        for (var attempt = 0; attempt < 4; attempt++)
         {
-            var resp = new ApiResponse { Success = false, Code = BusinessCode.NotFound, Message = "目标用户不存在" };
-            await _auditWriter.WriteAsync(admin.Id, admin.Username, action, operatorLabel, requestLog, resp, operatorLabel,
-                targetName, AuditResult.Failed, AuditReason.NotFound);
-            return NotFound(resp);
-        }
-
-        var statusBefore = $"{target.Username}·{UserRoles.Label(target.Role)}";
-
-        // 目标侧的统一判定：管理员除自己外皆可处置（含审计管理员与其它管理员）。
-        // 自己已被上面的约束 3 提前拦下，这里兜住的是"更低身份的操作者"。
-        if (!UserRoles.CanBeManagedBy(admin, target))
-        {
-            var resp = new ApiResponse
+            var target = await _db.Users.Find(u => u.Username == targetName).FirstOrDefaultAsync();
+            if (target == null)
             {
-                Success = false,
-                Code = BusinessCode.ForbiddenTarget,
-                Message = $"当前身份「{UserRoles.Label(admin.Role)}」不能变更"
-                    + $"「{UserRoles.Label(target.Role)}」账号的角色"
-            };
-            await _auditWriter.WriteAsync(admin.Id, admin.Username, action, statusBefore, requestLog, resp, statusBefore,
-                target.Username, AuditResult.Failed, AuditReason.ForbiddenTarget);
-            return BadRequest(resp);
-        }
-
-        if (target.Role == newRole)
-        {
-            var resp = new ApiResponse
-            {
-                Success = false,
-                Code = BusinessCode.RoleUnchanged,
-                Message = $"该账号的角色已经是「{UserRoles.Label(newRole)}」"
-            };
-            // 这里原先误用了 AuditReason.EmptyFields（"字段为空"），与事实不符。
-            // 语义上属于"目标状态与请求状态一致，无需变更"，单独给一条码，
-            // 免得审计员按 EMPTY_FIELDS 检索时捞出一堆压根没缺字段的记录。
-            await _auditWriter.WriteAsync(admin.Id, admin.Username, action, statusBefore, requestLog, resp, statusBefore,
-                target.Username, AuditResult.Failed, AuditReason.RoleUnchanged);
-            return BadRequest(resp);
-        }
-
-        target.Role = newRole;
-        await _db.Users.ReplaceOneAsync(u => u.Id == target.Id, target);
-
-        // 角色变了，旧票据必须作废：让当事人重新登录、以新身份建立会话。
-        // 虽然实时查库已让旧票据立刻失去旧权限，但明确吊销能避免
-        // "界面还停留在旧身份"带来的困惑。
-        await _sessions.RevokeAllForUserAsync(target.Username, "角色已变更，需重新登录");
-
-        var statusAfter = $"{target.Username}·{UserRoles.Label(newRole)}";
-        var response = new ApiResponse
-        {
-            Success = true,
-            Code = BusinessCode.Ok,
-            Message = $"已将「{target.Username}」的角色变更为「{UserRoles.Label(newRole)}」，该账号需重新登录",
-            Data = new
-            {
-                Username = target.Username,
-                Role = newRole.ToString(),
-                RoleLabel = UserRoles.Label(newRole),
-                ReLoginRequired = true
+                var resp = new ApiResponse { Success = false, Code = BusinessCode.NotFound, Message = "目标用户不存在" };
+                await _auditWriter.WriteAsync(admin.Id, admin.Username, action, operatorLabel, requestLog, resp, operatorLabel,
+                    targetName, AuditResult.Failed, AuditReason.NotFound);
+                return NotFound(resp);
             }
+
+            var statusBefore = $"{target.Username}·{UserRoles.Label(target.Role)}";
+
+            // 目标侧的统一判定：管理员除自己外皆可处置（含审计管理员与其它管理员）。
+            // 自己已被上面的约束 3 提前拦下，这里兜住的是"更低身份的操作者"。
+            if (!UserRoles.CanBeManagedBy(admin, target))
+            {
+                var resp = new ApiResponse
+                {
+                    Success = false,
+                    Code = BusinessCode.ForbiddenTarget,
+                    Message = $"当前身份「{UserRoles.Label(admin.Role)}」不能变更"
+                        + $"「{UserRoles.Label(target.Role)}」账号的角色"
+                };
+                await _auditWriter.WriteAsync(admin.Id, admin.Username, action, statusBefore, requestLog, resp, statusBefore,
+                    target.Username, AuditResult.Failed, AuditReason.ForbiddenTarget);
+                return BadRequest(resp);
+            }
+
+            if (target.Role == newRole)
+            {
+                var resp = new ApiResponse
+                {
+                    Success = false,
+                    Code = BusinessCode.RoleUnchanged,
+                    Message = $"该账号的角色已经是「{UserRoles.Label(newRole)}」"
+                };
+                // 这里原先误用了 AuditReason.EmptyFields（"字段为空"），与事实不符。
+                // 语义上属于"目标状态与请求状态一致，无需变更"，单独给一条码，
+                // 免得审计员按 EMPTY_FIELDS 检索时捞出一堆压根没缺字段的记录。
+                await _auditWriter.WriteAsync(admin.Id, admin.Username, action, statusBefore, requestLog, resp, statusBefore,
+                    target.Username, AuditResult.Failed, AuditReason.RoleUnchanged);
+                return BadRequest(resp);
+            }
+
+            var updated = await _userState.SetRoleAsync(target, newRole);
+            if (updated is null) continue;
+
+            // 角色变了，旧票据必须作废：让当事人重新登录、以新身份建立会话。
+            // 虽然实时查库已让旧票据立刻失去旧权限，但明确吊销能避免
+            // "界面还停留在旧身份"带来的困惑。
+            await _sessions.RevokeAllForUserAsync(updated.Username, "角色已变更，需重新登录");
+
+            var statusAfter = $"{updated.Username}·{UserRoles.Label(newRole)}";
+            var response = new ApiResponse
+            {
+                Success = true,
+                Code = BusinessCode.Ok,
+                Message = $"已将「{updated.Username}」的角色变更为「{UserRoles.Label(newRole)}」，该账号需重新登录",
+                Data = new
+                {
+                    Username = updated.Username,
+                    Role = newRole.ToString(),
+                    RoleLabel = UserRoles.Label(newRole),
+                    ReLoginRequired = true
+                }
+            };
+            await _auditWriter.WriteAsync(admin.Id, admin.Username, action, statusBefore, requestLog, response,
+                statusAfter, updated.Username, AuditResult.Success);
+            return Ok(response);
+        }
+
+        var conflict = new ApiResponse
+        {
+            Success = false,
+            Code = BusinessCode.RoleUnchanged,
+            Message = "目标账号角色刚被其它操作修改，请刷新后重试"
         };
-        await _auditWriter.WriteAsync(admin.Id, admin.Username, action, statusBefore, requestLog, response,
-            statusAfter, target.Username, AuditResult.Success);
-        return Ok(response);
+        await _auditWriter.WriteAsync(admin.Id, admin.Username, action, operatorLabel, requestLog, conflict,
+            operatorLabel, targetName, AuditResult.Failed, AuditReason.RoleUnchanged);
+        return Conflict(conflict);
     }
 
     /* ==================== 批量处置 ==================== */

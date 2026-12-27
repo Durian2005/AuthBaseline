@@ -153,6 +153,11 @@ public class Program
         // 注册 MongoDB 服务
         builder.Services.AddSingleton<MongoDbService>();
 
+        // Users 集合的唯一原子写入口（字段级条件更新）：失败计数、锁定、解锁、
+        // 冻结、改角色、登录完成都走它，控制器不再对 Users 做整篇 ReplaceOne。
+        builder.Services.AddSingleton(sp =>
+            new UserStateStore(sp.GetRequiredService<MongoDbService>().Users));
+
         // ---- 邮箱验证码 ----
         // 授权码等敏感项支持环境变量覆盖，避免落在安装目录的配置文件里被覆盖安装冲掉。
         var emailOptions = new EmailOptions();

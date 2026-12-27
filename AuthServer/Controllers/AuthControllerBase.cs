@@ -25,6 +25,8 @@ public abstract class AuthControllerBase : ControllerBase
     protected readonly MongoDbService _db;
     protected readonly AuditWriter _auditWriter;
     protected readonly SessionService _sessions;
+    /// <summary>Users 集合的唯一原子写入口：字段级条件更新，取代整篇 ReplaceOne。</summary>
+    protected readonly UserStateStore _userState;
 
     /// <summary>
     /// 一次性确认凭据的核销处。放在基类而不是三个子类各拿一份：
@@ -37,8 +39,9 @@ public abstract class AuthControllerBase : ControllerBase
     /// 判定会在每次返回用户列表时对每个账号跑一遍，不宜每次都去解析配置。
     /// </summary>
     protected readonly int _dormantThresholdDays;
-    protected const int MaxFailedAttempts = 3;
-    protected static readonly TimeSpan LockoutDuration = TimeSpan.FromMinutes(3);
+    // 策略常量定义在 UserStateStore（原子写入口要用）；这里只是沿用旧名字。
+    protected const int MaxFailedAttempts = UserStateStore.MaxFailedAttempts;
+    protected static readonly TimeSpan LockoutDuration = UserStateStore.LockoutDuration;
     /// <summary>
     /// 失败计数的统计窗口：**只统计这么长时间之内**的失败。
     ///
@@ -47,16 +50,17 @@ public abstract class AuthControllerBase : ControllerBase
     /// 刻意写成两个常量而不是复用一个：它们只是巧合同值，
     /// 将来完全可能分别调整（例如窗口放宽到 5 分钟而锁定时长不动）。
     /// </summary>
-    protected static readonly TimeSpan FailureWindow = TimeSpan.FromMinutes(3);
+    protected static readonly TimeSpan FailureWindow = UserStateStore.FailureWindow;
 
     protected AuthControllerBase(MongoDbService db, AuditWriter auditWriter,
         SessionService sessions, IConfiguration configuration,
-        OtpConfirmStore confirms)
+        OtpConfirmStore confirms, UserStateStore userState)
     {
         _db = db;
         _auditWriter = auditWriter;
         _sessions = sessions;
         _confirms = confirms;
+        _userState = userState;
         _dormantThresholdDays = DormantAccountService.ReadThreshold(configuration);
     }
 
@@ -186,151 +190,73 @@ public abstract class AuthControllerBase : ControllerBase
             forward ? AuditReason.ClockRolledForward : AuditReason.ClockRolledBackward);
     }
 
-    /**
-     * 清除锁定时钟锚点。**只由 ResetFailedAttempts 调用**，故为 private：
-     * 清零涉及 5 个字段，多一个调用方就多一处漏清的机会。
-     *
-     * 与 lockoutEnd 的清除必须同步：
-     * 锚点若留在文档里而锁定已结束，下一次锁定虽然会覆盖它们，
-     * 但"锁定已解除却仍带着锁定锚点"这个中间状态会让任何按字段排查的人把结论带偏。
-     * 让 lockoutEnd 为 null 与三个锚点为 null 保持等价，是最省心的不变式。
-     */
-    private static void ClearLockoutAnchor(User user)
-    {
-        user.LockoutWallAt = null;
-        user.LockoutUptimeAt = null;
-        user.LockoutDriftLogged = false;
-    }
-
     /* ==================== 失败计数窗口的调用侧 ==================== */
 
     /**
-     * 记一次口令失败，并回答"累计是否已达到锁定阈值"。
+     * 记一次失败（窗口累计 + 可能锁定）并处理"未锁定阶段拨钟"的留痕。
      *
-     * 为什么窗口判定要住在这里、而不是让登录接口自己算：
-     *   "窗口有多长"（FailureWindow）与"窗口过期了没有"（TimeGuard.WindowExpired）
-     *   是同一件事的两半。摊到调用方去写，将来多一个会累计失败的入口
-     *   （例如改密时校验旧口令），就会出现第二份窗口语义，两份迟早会走偏。
+     * 落库由 <see cref="UserStateStore.RecordFailureAsync"/> 用 CAS 完成：
+     * "读计数 → 加一 → 整篇写回"在并发下会丢更新（N 个并行请求各写回 1，
+     * 3 次阈值永远达不到），这正是本方法不再改动内存对象、也不再整篇 Replace 的原因。
      *
-     * 顺序是本方法的全部要点，而且有两层：
-     *   1. **先判窗口过期，再累加**。
-     *      已过期 ⇒ 上一串失败不再算数：计数归零、清掉旧锚点，本次成为新窗口的第 1 次。
-     *      未过期 ⇒ 直接累加，**锚点保持不动**。
-     *        一旦每次失败都把锚点刷成"现在"，窗口就会被无限续期，
-     *        "3 分钟内 3 次"会退化成"只要不停手就永远锁不上"。
-     *   2. **背离检测必须排在更前面**（在锚点被改写或清空之前）。
-     *      搬完锚点再算背离，读到的是"锚点与现在一致"，拨钟反而查不出来。
-     *
-     * 它同时是"未锁定状态下拨钟"的**唯一留痕点**：
-     *   锁定之后再拨钟走的是 TimeGuard.Assess 那条路（那里靠 lockoutDriftLogged 收敛），
-     *   而锁定**之前**的拨钟过去完全静默 —— 攻击者在 3 次尝试之内拨钟不留任何痕迹。
-     *   这里刻意不引入新的去重字段：一轮窗口内最多产生 2 条（第 1 次没有锚点可比，
-     *   第 3 次就已经锁定），速率不超过 LOGIN_FAILED 本身，淹没不了审计。
+     * 背离留痕只在**本次失败真的写进库**（Recorded）时写一条：抢输的一方会重读重算，
+     * 不该在重试路径上重复记 CLOCK_ANOMALY。偏移检测本身仍先于锚点改写
+     * （由 UserStateStore 保证与改造前同一顺序）。
      */
-    protected async Task<bool> RegisterFailedAttemptAsync(User user, DateTime wallNow, long uptimeMs, string target)
+    protected async Task<RecordFailureResult> RecordFailureAsync(User user, string target)
     {
-        var hasWindow = user.FailedLoginAttempts > 0;
+        // 两个时间读数只取一次：窗口锚点与锁定锚点必须同起点。
+        var wallNow = TimeGuard.WallNow();
+        var uptimeMs = TimeGuard.UptimeMs();
+        var result = await _userState.RecordFailureAsync(user, wallNow, uptimeMs);
 
-        // 背离检测放在最前，理由见方法说明第 2 条。
-        //
-        // 两个方向都记（与锁定判定的口径逐字一致）：
-        //   前拨 —— 对攻击者有利的指纹，即"想靠改时间把窗口作废、重新拿回 3 次机会"；
-        //   回拨 —— 对攻击者无利，但典型成因是主板电池耗尽 / 虚拟机快照回滚，
-        //          这类故障本身就该在审计里留一笔。
-        // 只记前拨会让"有人动过时钟"这件事在审计里缺一半。
-        //
-        // 注意拨钟**不改变本次尝试的结果**：既不加罚、也不放过。
-        // 取证与裁决分开 —— 能拨钟的人本来就持有管理员权限，
-        // 给他加罚只是误伤普通人（详见 docs/reports/AUDIT-VERIFY-REPORT.md）。
-        if (hasWindow)
+        if (result.Outcome == RecordFailureOutcome.Recorded
+            && result.Drift != ClockDrift.None
+            && result.Snapshot is not null)
         {
-            var (drift, driftSeconds, uptimeImpliedNow) = TimeGuard.WindowDrift(
-                user.FailedWindowWallAt, user.FailedWindowUptimeAt, wallNow, uptimeMs);
-            if (drift != ClockDrift.None)
-                await LogClockAnomalyAsync(user, drift, driftSeconds, uptimeImpliedNow,
-                    "FAILED_ATTEMPT_WINDOW", target, null);
+            await LogClockAnomalyAsync(result.Snapshot, result.Drift, result.DriftSeconds,
+                result.UptimeImpliedNow, "FAILED_ATTEMPT_WINDOW", target, null);
         }
-
-        if (hasWindow &&
-            TimeGuard.WindowExpired(user.FailedWindowWallAt, user.FailedWindowUptimeAt,
-                wallNow, uptimeMs, FailureWindow))
-        {
-            user.FailedLoginAttempts = 0;
-            ClearAttemptWindow(user);
-        }
-
-        if (user.FailedLoginAttempts == 0)
-        {
-            user.FailedWindowWallAt = wallNow;
-            user.FailedWindowUptimeAt = uptimeMs;
-        }
-
-        user.FailedLoginAttempts++;
-        return user.FailedLoginAttempts >= MaxFailedAttempts;
+        return result;
     }
 
-    /** 清除"失败计数窗口"的两个锚点。**只由 ResetFailedAttempts 调用**。 */
-    private static void ClearAttemptWindow(User user)
-    {
-        user.FailedWindowWallAt = null;
-        user.FailedWindowUptimeAt = null;
-    }
+    /** 计次失败的统一结果：给用户看的锁定话术（未锁定为 null）+ 落库后的最新快照。 */
+    protected sealed record CountedFailureOutcome(string? LockMessage, User Fresh, bool Counted);
 
     /**
-     * 记一次**应当计次**的验证失败（口令错 / 人脸判错 / 二次口令错），
-     * 并处理由此可能触发的锁定。返回值：未触发锁定为 null，触发则为给用户看的锁定话术。
+     * 记一次**应当计次**的验证失败（人脸判错等），并处理由此可能触发的锁定。
      *
-     * 为什么把这段抽出来：登录第二因子与"删除/更换人脸时的二次口令"是两条独立路径，
-     * 但"累加 → 达到阈值就锁定 → 落库"这三步必须逐字一致。
-     * 各写一份的后果是两条路径的锁定锚点写法可能不同，
-     * 而锚点一旦不同，"锁定到底什么时候到期"就会出现两套答案。
-     *
+     * 返回值 LockMessage：未触发（且未处于）锁定为 null；否则为给用户看的锁定话术。
      * ⚠️ 只接受**已经判定为计次**的失败。计次与否由调用方按
-     * <c>FaceCodes.IsCounted</c> / 口令校验结果决定，本方法不做二次判断 ——
+     * <c>FaceCodes.IsCounted</c> / <c>FaceIdCodes.IsCounted</c> 决定，本方法不做二次判断 ——
      * 判断只应有一个出口，否则"到底谁说了算"迟早会变成两处不一致。
      */
-    protected async Task<string?> ApplyCountedFailureAsync(User user)
+    protected async Task<CountedFailureOutcome> ApplyCountedFailureAsync(User user)
     {
-        // 两个时间读数只取一次：分两次读会拿到两个不同步的"现在"，
-        // 让本该同起点的"窗口锚点"与"锁定锚点"对不上。
-        var failWallNow = TimeGuard.WallNow();
-        var failUptimeMs = TimeGuard.UptimeMs();
+        var result = await RecordFailureAsync(user, user.Username);
+        var fresh = result.Snapshot ?? user;
 
-        var thresholdReached = await RegisterFailedAttemptAsync(user, failWallNow, failUptimeMs, user.Username);
-
-        string? lockMessage = null;
-        if (thresholdReached)
+        if (result.Outcome == RecordFailureOutcome.Recorded)
         {
-            user.Status = UserStatus.Locked;
-            // 锁定时同时记下两个锚点：墙钟 + 系统运行时长（理由见 Login 里的同类注释）。
-            user.LockoutEnd = failWallNow.Add(LockoutDuration);
-            user.LockoutWallAt = failWallNow;
-            user.LockoutUptimeAt = failUptimeMs;
-            // 新一轮锁定：把"已就时钟背离告警过"的标记归零。
-            user.LockoutDriftLogged = false;
-            lockMessage = $"连续输错 {MaxFailedAttempts} 次，账号已锁定 {LockoutDuration.TotalMinutes} 分钟";
+            if (!result.ThresholdReached)
+                return new CountedFailureOutcome(null, fresh, true);
+
+            return new CountedFailureOutcome(
+                $"连续输错 {MaxFailedAttempts} 次，账号已锁定 {LockoutDuration.TotalMinutes} 分钟",
+                fresh, true);
         }
 
-        await _db.Users.ReplaceOneAsync(u => u.Id == user.Id, user);
-        return lockMessage;
-    }
+        if (result.Outcome == RecordFailureOutcome.AlreadyLocked)
+        {
+            // 并发的另一次失败已经先把账号锁上：不再重复加锁，只回显现有锁定的剩余时间。
+            var verdict = TimeGuard.Assess(fresh, TimeGuard.WallNow(), TimeGuard.UptimeMs());
+            return new CountedFailureOutcome(
+                $"账号已锁定，请 {Math.Max(1, verdict.RemainingSeconds)} 秒后再试", fresh, false);
+        }
 
-    /**
-     * 失败计数 + 锁定状态 + 两套时间锚点的**统一清除出口**。
-     *
-     * 为什么必须收成一个方法：清零原先散在 5 处（登录成功 / 登录时发现锁定已到期 /
-     * 发码时发现锁定已到期 / 重置口令成功 / 管理员解锁的两条分流），每处手写三行。
-     * 引入"失败计数窗口"后，一次清零牵动的字段从 2 个变成 5 个，
-     * 再散着写一定会漏 —— 而漏掉的后果不是"少清一个字段"这么轻：
-     * 计数清了而窗口锚点还挂着，下一次失败会被判成"旧窗口仍在有效期内",
-     * 于是这个用户被提前锁掉。收成一出口后，新增字段只需改这一处。
-     */
-    protected static void ResetFailedAttempts(User user)
-    {
-        user.FailedLoginAttempts = 0;
-        user.LockoutEnd = null;
-        ClearLockoutAnchor(user);
-        ClearAttemptWindow(user);
+        // NotActive / Missing：账号在此期间被冻结、退回待审核或删除 —— 本次失败不落库，
+        // 也不加锁（绝不能把管理员刚写入的状态改回去）。
+        return new CountedFailureOutcome(null, fresh, false);
     }
 
     /* ==================== 会话票据鉴权 ==================== */

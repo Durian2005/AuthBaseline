@@ -39,8 +39,8 @@ public class AccountController : AuthControllerBase
         VerificationService codes, EmailOptions emailOptions,
         FaceLoginService face, FaceTemplateStore faceTemplates, FacePreviewService preview,
         IConfiguration configuration, OtpConfirmStore confirms,
-        OtpChainStore chains, OtpChallengeStore challenges)
-        : base(db, auditWriter, sessions, configuration, confirms)
+        OtpChainStore chains, OtpChallengeStore challenges, UserStateStore userState)
+        : base(db, auditWriter, sessions, configuration, confirms, userState)
     {
         _codes = codes;
         _emailOptions = emailOptions;
@@ -318,20 +318,52 @@ public class AccountController : AuthControllerBase
 
             if (user.Status == UserStatus.Locked && user.LockoutEnd.HasValue)
             {
-                var verdict = TimeGuard.Assess(user, TimeGuard.WallNow(), TimeGuard.UptimeMs());
-                await LogClockDriftIfAnyAsync(user, verdict, "SEND_EMAIL_CODE", username);
+                // 自动解锁是条件写：CAS 未命中说明状态被并发改动，重读后重新判定（上限内）。
+                for (var attempt = 0; attempt < 16 && user.Status == UserStatus.Locked && user.LockoutEnd.HasValue; attempt++)
+                {
+                    var verdict = TimeGuard.Assess(user, TimeGuard.WallNow(), TimeGuard.UptimeMs());
+                    await LogClockDriftIfAnyAsync(user, verdict, "SEND_EMAIL_CODE", username);
 
-                if (verdict.Locked)
-                    return await LockoutRejectionAsync(user, verdict, failedAction, statusBefore,
-                        requestLog, username, "账号处于锁定状态，请 ", 423);
+                    if (verdict.Locked)
+                        return await LockoutRejectionAsync(user, verdict, failedAction, statusBefore,
+                            requestLog, username, "账号处于锁定状态，请 ", 423);
+
+                    // 锁定已到期：原子恢复启用态，避免"锁定期已过但仍被拒"的错觉
+                    var unlocked = await _userState.TryAutoUnlockAsync(user);
+                    if (unlocked is not null)
+                    {
+                        user = unlocked;
+                        statusBefore = user.Status.ToString();
+                        break;
+                    }
+
+                    var reloaded = await _userState.ReloadAsync(user.Id);
+                    if (reloaded is null) break;
+                    user = reloaded;
+                    statusBefore = user.Status.ToString();
+                }
+
+                // 并发过强、重试预算用尽仍停在 Locked：按锁定拒绝（fail-closed）。
+                if (user.Status == UserStatus.Locked)
+                    return await LockoutRejectionAsync(user,
+                        TimeGuard.Assess(user, TimeGuard.WallNow(), TimeGuard.UptimeMs()),
+                        failedAction, statusBefore, requestLog, username, "账号处于锁定状态，请 ", 423);
             }
 
-            // 锁定已到期：顺手恢复启用态，避免"锁定期已过但仍被拒"的错觉
-            if (user.Status == UserStatus.Locked)
+            // 解锁重读期间可能刚被冻结 / 退回待审核：再过一遍状态闸门，别把验证码发给停用账号。
+            if (user.Status == UserStatus.Pending || user.Status == UserStatus.Disabled)
             {
-                user.Status = UserStatus.Enabled;
-                ResetFailedAttempts(user);
-                await _db.Users.ReplaceOneAsync(u => u.Id == user.Id, user);
+                var pending = user.Status == UserStatus.Pending;
+                var blocked = new ApiResponse
+                {
+                    Success = false,
+                    Code = pending ? BusinessCode.PendingApproval : BusinessCode.AccountDisabled,
+                    Message = pending ? "账号待审核，暂不能重置密码" : "账号已被禁用，无法重置密码"
+                };
+                await _auditWriter.WriteAsync(user.Id, user.Username, failedAction, statusBefore, requestLog,
+                    blocked, statusBefore, username, AuditResult.Failed,
+                    pending ? AuditReason.PendingApproval : AuditReason.AccountDisabled);
+                return StatusCode(403, blocked);
             }
         }
 
@@ -494,9 +526,11 @@ public class AccountController : AuthControllerBase
 
         // 链已换新 ⇒ 顺带清掉锁定与失败计数（否则改完口令仍被锁在门外）。
         // 放在重建**之后**：重建失败时"什么都没改"是最容易解释的失败形态。
-        ResetFailedAttempts(user);
-        if (user.Status == UserStatus.Locked) user.Status = UserStatus.Enabled;
-        await _db.Users.ReplaceOneAsync(u => u.Id == user.Id, user);
+        // 字段级更新而非整篇写回：清计数不动其它字段；只有仍处于 Locked 才恢复 Enabled，
+        // 若并发期间被管理员冻结（Disabled），这里不会把它改回 Enabled。
+        await _userState.ClearFailedAttemptsAsync(user.Id);
+        await _userState.UnlockIfLockedAsync(user.Id);
+        user = await _userState.ReloadAsync(user.Id) ?? user;
 
         var response = new ApiResponse<UserResponse>
         {
@@ -712,8 +746,8 @@ public class AccountController : AuthControllerBase
             // 旧口令登不进来（口令路径已删），可它仍是可离线爆破的验证材料，
             // 而且会让下一次 `--rechain` 的「旧口令校验」通过的是**重置前**的口令。
             //
-            // 先改内存副本再 Unset：调用方随后可能整篇 ReplaceOneAsync（reset-password 就是这样），
-            // 只清库会被内存里的旧值写回来。
+            // 只清这一个字段（Unset），不整篇覆盖用户文档；
+            // 内存副本同步置空，调用方随后用它做响应/审计时不会带着旧值。
             user.PasswordHash = null;
             try
             {

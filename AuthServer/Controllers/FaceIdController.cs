@@ -36,8 +36,8 @@ public class FaceIdController : AuthControllerBase
     public FaceIdController(MongoDbService db, AuditWriter auditWriter, SessionService sessions,
         IConfiguration configuration,
         FaceIdEnrollService enroll, FaceIdLoginService login, FaceIdTemplateStore templates,
-        OtpConfirmStore confirms)
-        : base(db, auditWriter, sessions, configuration, confirms)
+        OtpConfirmStore confirms, UserStateStore userState)
+        : base(db, auditWriter, sessions, configuration, confirms, userState)
     {
         _enroll = enroll;
         _login = login;
@@ -130,9 +130,11 @@ public class FaceIdController : AuthControllerBase
             // 计次与否**由码决定**（FaceIdCodes.IsCounted），调用点不许自己判断：
             //   活体失败 = 攻击信号 ⇒ 与口令错同等累加失败窗口（P1b 起）；
             //   质量类/引擎类 = 配合或环境问题 ⇒ 一律不计，否则用户反复调整坐姿就会把自己锁掉。
-            var countedLock = FaceIdCodes.IsCounted(outcome.AuditReason)
+            var failure = FaceIdCodes.IsCounted(outcome.AuditReason)
                 ? await ApplyCountedFailureAsync(user)
                 : null;
+            if (failure is not null) user = failure.Fresh;
+            var countedLock = failure?.LockMessage;
 
             // 引擎不可用属于本机环境问题（503），质量不合格属于"这次没配合好"（400）。
             // 两者在审计里也分开（FaceIdEngineUnavailable vs FaceIdEnrollRejected）。
@@ -308,9 +310,29 @@ public class FaceIdController : AuthControllerBase
 
         if (outcome.Success)
         {
-            ResetFailedAttempts(user);
-            user.LastLoginAt = DateTime.UtcNow;
-            await _db.Users.ReplaceOneAsync(u => u.Id == user.Id, user);
+            // 字段级条件写（Status == Enabled）：清计数/窗口 + 记 lastLoginAt。
+            // 若收尾前账号被并发冻结 / 锁定 / 注销，条件不命中 → 不发票据。
+            var updated = await _userState.CompleteLoginAsync(user.Id, DateTime.UtcNow);
+            if (updated is null)
+            {
+                var fresh = await _userState.ReloadAsync(user.Id);
+                var disabled = fresh?.Status == UserStatus.Disabled;
+                var locked = fresh?.Status == UserStatus.Locked;
+                var denied = new ApiResponse
+                {
+                    Success = false,
+                    Code = disabled ? BusinessCode.AccountDisabled
+                        : locked ? BusinessCode.AccountLocked : BusinessCode.AccountNotEnabled,
+                    Message = disabled ? "账号已被禁用，请联系管理员"
+                        : locked ? "账号已锁定" : "账号状态已变化，请重新登录"
+                };
+                await _auditWriter.WriteAsync(user.Id, user.Username, AuditAction.LoginFailed, statusBefore, requestLog,
+                    denied, fresh?.Status.ToString() ?? "N/A", user.Username, AuditResult.Failed,
+                    disabled ? AuditReason.AccountDisabled
+                        : locked ? AuditReason.AccountLocked : AuditReason.AccountNotEnabled);
+                return Unauthorized(denied);
+            }
+            user = updated;
 
             var issued = await _sessions.IssueAsync(user);
             var ok = new ApiResponse<LoginResult>
@@ -350,7 +372,9 @@ public class FaceIdController : AuthControllerBase
         // 失败：计次与否**只看码**（与录入侧同一套规则）。
         var auditReason = FaceIdCodes.ToAuditReason(outcome.BusinessCode);
         var counted = FaceIdCodes.IsCounted(auditReason);
-        var lockMessage = counted ? await ApplyCountedFailureAsync(user) : null;
+        var failure = counted ? await ApplyCountedFailureAsync(user) : null;
+        if (failure is not null) user = failure.Fresh;
+        var lockMessage = failure?.LockMessage;
 
         var body = new ApiResponse
         {

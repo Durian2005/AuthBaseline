@@ -33,8 +33,8 @@ public class AuthController : AuthControllerBase
     public AuthController(MongoDbService db, AuditWriter auditWriter, SessionService sessions,
         TransportInfo transport, IConfiguration configuration, FaceLoginService face,
         FacePreviewService preview, OtpChainStore chains, OtpChallengeStore challenges,
-        OtpConfirmStore confirms)
-        : base(db, auditWriter, sessions, configuration, confirms)
+        OtpConfirmStore confirms, UserStateStore userState)
+        : base(db, auditWriter, sessions, configuration, confirms, userState)
     {
         _transport = transport;
         _face = face;
@@ -448,20 +448,49 @@ public class AuthController : AuthControllerBase
         // 于是把电脑时间往前拨 3 分钟并不会让这里放行。
         if (user.Status == UserStatus.Locked && user.LockoutEnd.HasValue)
         {
-            var verdict = TimeGuard.Assess(user, TimeGuard.WallNow(), TimeGuard.UptimeMs());
-            await LogClockDriftIfAnyAsync(user, verdict, "LOGIN", username);
+            // 自动解锁是条件写：状态或锚点被并发改动（管理员解锁 / 冻结 / 新锁定）时
+            // 条件不命中，必须重读后重新判定，绝不拿旧快照把账号写回去。
+            for (var attempt = 0; attempt < 16 && user.Status == UserStatus.Locked && user.LockoutEnd.HasValue; attempt++)
+            {
+                var verdict = TimeGuard.Assess(user, TimeGuard.WallNow(), TimeGuard.UptimeMs());
+                await LogClockDriftIfAnyAsync(user, verdict, "LOGIN", username);
 
-            if (verdict.Locked)
+                if (verdict.Locked)
+                    return new LoginCandidate(null, statusBefore,
+                        await LockoutRejectionAsync(user, verdict, AuditAction.LoginFailed, statusBefore,
+                            requestLog, username, "账号已锁定，请 ", 401));
+
+                // 锁定时间已过（按可靠时刻判断），原子恢复为启用状态：
+                // 失败计数与窗口锚点一并清掉，解锁后应当从 0 重新数满 3 次。
+                var unlocked = await _userState.TryAutoUnlockAsync(user);
+                if (unlocked is not null)
+                {
+                    user = unlocked;
+                    statusBefore = UserStatus.Enabled.ToString();
+                    break;
+                }
+
+                var reloaded = await _userState.ReloadAsync(user.Id);
+                if (reloaded is null)
+                {
+                    var gone = new ApiResponse { Success = false, Code = BusinessCode.InvalidCredentials, Message = "用户名或密码错误" };
+                    await _auditWriter.WriteAsync("anonymous", username, AuditAction.LoginFailed, "N/A", requestLog, gone, "N/A",
+                        username, AuditResult.Failed, AuditReason.InvalidCredentials);
+                    return new LoginCandidate(null, "N/A", Unauthorized(gone));
+                }
+                user = reloaded;
+                statusBefore = user.Status.ToString();
+            }
+
+            // 并发过强、重试预算用尽仍停在 Locked：按锁定拒绝（fail-closed），
+            // 绝不能带着 Locked 状态继续去验凭据。
+            if (user.Status == UserStatus.Locked)
+            {
+                var verdict = TimeGuard.Assess(user, TimeGuard.WallNow(), TimeGuard.UptimeMs());
                 return new LoginCandidate(null, statusBefore,
                     await LockoutRejectionAsync(user, verdict, AuditAction.LoginFailed, statusBefore,
                         requestLog, username, "账号已锁定，请 ", 401));
-
-            // 锁定时间已过（按可靠时刻判断），自动恢复为启用状态
-            // 失败计数与窗口锚点一并清掉：解锁后应当从 0 重新数满 3 次。
-            user.Status = UserStatus.Enabled;
-            ResetFailedAttempts(user);
-            await _db.Users.ReplaceOneAsync(u => u.Id == user.Id, user);
-            statusBefore = UserStatus.Enabled.ToString();
+            }
         }
 
         if (user.Status == UserStatus.Pending)
@@ -506,62 +535,69 @@ public class AuthController : AuthControllerBase
     private async Task<IActionResult> RejectFirstFactorAsync(User user, string statusBefore, object requestLog,
         string target, string mismatchReason)
     {
-        // 两个时间读数只取一次，供"失败计数窗口的锚点"与"锁定锚点"共用：
-        // 分两次读会拿到两个不同步的"现在"，让本应同起点的锚点对不上。
-        var failWallNow = TimeGuard.WallNow();
-        var failUptimeMs = TimeGuard.UptimeMs();
-
-        // 计一次失败：只有落在同一个窗口（FailureWindow）内的才累加。
-        // 窗口过期时由它把计数归零、本次成为新窗口的第 1 次 ——
-        // 这里刻意不自己判"过期没有"，窗口语义只有基类那一份实现。
+        // 计一次失败：窗口累计 +（可能）锁定全部在一次条件写里完成（见 UserStateStore）。
         // 它同时是"还没锁定就拨钟"的唯一留痕点：拨钟不改变本次尝试的结果
         // （不加罚、也不放过），只让"有人动过时钟"在审计里留下一条。
-        var thresholdReached = await RegisterFailedAttemptAsync(user, failWallNow, failUptimeMs, target);
+        var result = await RecordFailureAsync(user, target);
+        var fresh = result.Snapshot ?? user;
 
-        string? message;
+        string message;
         string code;
         string reason;
-        UserStatus newStatus = user.Status;
-        DateTime? lockoutEnd = user.LockoutEnd;
 
-        if (thresholdReached)
+        switch (result.Outcome)
         {
-            newStatus = UserStatus.Locked;
-            // 锁定时同时记下**两个**时间锚点：墙钟 + 系统运行时长。
-            // 只记墙钟的话，"现在到了没有"就还得再读一次墙钟，
-            // 而墙钟恰恰是能被拨动的那一个（拨快 3 分钟即可解锁）；
-            // 运行时长不受拨钟影响，两者一对比就知道这段时间真实过去了多久。
-            lockoutEnd = failWallNow.Add(LockoutDuration);
-            user.Status = newStatus;
-            user.LockoutEnd = lockoutEnd;
-            user.LockoutWallAt = failWallNow;
-            user.LockoutUptimeAt = failUptimeMs;
-            // 新的一轮锁定：把"已就时钟背离告警过"的标记归零，
-            // 否则上一轮留下的 true 会让这一轮的拨钟不再留痕。
-            user.LockoutDriftLogged = false;
-            message = $"连续输错 {MaxFailedAttempts} 次密码，账号已锁定 {LockoutDuration.TotalMinutes} 分钟";
-            code = BusinessCode.AccountLocked;
-            // 本次尝试既"凭据错"也"触发锁定"，审计语义上按更严重的锁定归类：
-            // 审计员要能一条查询捞出"所有因凭据错误而锁定的事件"。
-            reason = AuditReason.AccountLocked;
-        }
-        else
-        {
-            message = $"密码错误，还剩 {MaxFailedAttempts - user.FailedLoginAttempts} 次机会";
-            code = BusinessCode.InvalidCredentials;
-            reason = mismatchReason;
+            case RecordFailureOutcome.Recorded when result.ThresholdReached:
+                message = $"连续输错 {MaxFailedAttempts} 次密码，账号已锁定 {LockoutDuration.TotalMinutes} 分钟";
+                code = BusinessCode.AccountLocked;
+                // 本次尝试既"凭据错"也"触发锁定"，审计语义上按更严重的锁定归类：
+                // 审计员要能一条查询捞出"所有因凭据错误而锁定的事件"。
+                reason = AuditReason.AccountLocked;
+                break;
+
+            case RecordFailureOutcome.Recorded:
+                message = $"密码错误，还剩 {MaxFailedAttempts - fresh.FailedLoginAttempts} 次机会";
+                code = BusinessCode.InvalidCredentials;
+                reason = mismatchReason;
+                break;
+
+            case RecordFailureOutcome.AlreadyLocked:
+                // 并发的另一次失败先触发了锁定：不再加锁，只回显剩余时间。
+                var verdict = TimeGuard.Assess(fresh, TimeGuard.WallNow(), TimeGuard.UptimeMs());
+                message = $"账号已锁定，请 {Math.Max(1, verdict.RemainingSeconds)} 秒后再试";
+                code = BusinessCode.AccountLocked;
+                reason = AuditReason.AccountLocked;
+                break;
+
+            case RecordFailureOutcome.NotActive when fresh.Status == UserStatus.Disabled:
+                message = "账号已被冻结，如需恢复请联系用户管理员";
+                code = BusinessCode.AccountDisabled;
+                reason = AuditReason.AccountDisabled;
+                break;
+
+            case RecordFailureOutcome.NotActive when fresh.Status == UserStatus.Pending:
+                message = "账号待审核，请联系管理员";
+                code = BusinessCode.PendingApproval;
+                reason = AuditReason.PendingApproval;
+                break;
+
+            default:
+                // Missing（被并发注销）或其它并发状态：统一按凭据错误回，绝不写回旧快照。
+                message = "用户名或密码错误";
+                code = BusinessCode.InvalidCredentials;
+                reason = AuditReason.InvalidCredentials;
+                break;
         }
 
-        await _db.Users.ReplaceOneAsync(u => u.Id == user.Id, user);
         var resp = new ApiResponse
         {
             Success = false,
             Code = code,
             Message = message,
-            Data = new { FailedAttempts = user.FailedLoginAttempts, LockoutEnd = lockoutEnd }
+            Data = new { FailedAttempts = fresh.FailedLoginAttempts, LockoutEnd = fresh.LockoutEnd }
         };
-        await _auditWriter.WriteAsync(user.Id, user.Username, AuditAction.LoginFailed, statusBefore, requestLog, resp, user.Status.ToString(),
-            target, AuditResult.Failed, reason);
+        await _auditWriter.WriteAsync(user.Id, user.Username, AuditAction.LoginFailed, statusBefore, requestLog, resp,
+            fresh.Status.ToString(), target, AuditResult.Failed, reason);
         return Unauthorized(resp);
     }
 
@@ -684,17 +720,47 @@ public class AuthController : AuthControllerBase
         // 仍会被人脸这一步放进来 —— 等于给处置动作留了一个时间窗。
         if (user.Status == UserStatus.Locked && user.LockoutEnd.HasValue)
         {
-            var verdict = TimeGuard.Assess(user, TimeGuard.WallNow(), TimeGuard.UptimeMs());
-            await LogClockDriftIfAnyAsync(user, verdict, "LOGIN_FACE", user.Username);
+            // 同上：自动解锁用条件写，未命中就重读重判（并发冻结/新锁定都不能被旧快照覆盖）。
+            for (var attempt = 0; attempt < 16 && user.Status == UserStatus.Locked && user.LockoutEnd.HasValue; attempt++)
+            {
+                var verdict = TimeGuard.Assess(user, TimeGuard.WallNow(), TimeGuard.UptimeMs());
+                await LogClockDriftIfAnyAsync(user, verdict, "LOGIN_FACE", user.Username);
 
-            if (verdict.Locked)
+                if (verdict.Locked)
+                    return await LockoutRejectionAsync(user, verdict, AuditAction.FaceLoginFailed, statusBefore,
+                        requestLog, user.Username, "账号已锁定，请 ", 401);
+
+                var unlocked = await _userState.TryAutoUnlockAsync(user);
+                if (unlocked is not null)
+                {
+                    user = unlocked;
+                    statusBefore = UserStatus.Enabled.ToString();
+                    break;
+                }
+
+                var reloaded = await _userState.ReloadAsync(user.Id);
+                if (reloaded is null)
+                {
+                    var gone = new ApiResponse
+                    {
+                        Success = false,
+                        Code = BusinessCode.FaceChallengeInvalid,
+                        Message = FaceCodes.MessageFor("FACE_CHALLENGE_INVALID")
+                    };
+                    await _auditWriter.WriteAsync(user.Id, user.Username, AuditAction.FaceLoginFailed, statusBefore,
+                        requestLog, gone, "N/A", user.Username, AuditResult.Failed, AuditReason.FaceChallengeInvalid);
+                    return Unauthorized(gone);
+                }
+                user = reloaded;
+                statusBefore = user.Status.ToString();
+            }
+
+            if (user.Status == UserStatus.Locked)
+            {
+                var verdict = TimeGuard.Assess(user, TimeGuard.WallNow(), TimeGuard.UptimeMs());
                 return await LockoutRejectionAsync(user, verdict, AuditAction.FaceLoginFailed, statusBefore,
                     requestLog, user.Username, "账号已锁定，请 ", 401);
-
-            user.Status = UserStatus.Enabled;
-            ResetFailedAttempts(user);
-            await _db.Users.ReplaceOneAsync(u => u.Id == user.Id, user);
-            statusBefore = UserStatus.Enabled.ToString();
+            }
         }
 
         if (user.Status == UserStatus.Disabled)
@@ -751,7 +817,12 @@ public class AuthController : AuthControllerBase
         // 否则用户会被自己的摄像头误伤到锁号，而症状（"我明明是对的脸却登不上"）极难归因。
         string? lockMessage = null;
         if (result.Counted)
-            lockMessage = await ApplyCountedFailureAsync(user);
+        {
+            var failure = await ApplyCountedFailureAsync(user);
+            lockMessage = failure.LockMessage;
+            // 以落库后的最新快照为准：计数 / 锁定字段 / 状态都取库里的事实。
+            user = failure.Fresh;
+        }
         // 不计次的分支刻意**不写库**：质量问题不改变账号上的任何字段。
         // 多写一次除了浪费一次往返，还会让"这次到底动没动计数"变得难以从代码上一眼看清。
 
@@ -873,23 +944,51 @@ public class AuthController : AuthControllerBase
     private async Task<IActionResult> CompleteLoginAsync(User user, string statusBefore, object requestLog,
         string target, bool secondFactor)
     {
-        // 失败计数与窗口一起归零（下次要从 0 重新数满 3 次）。
-        // 走统一出口 —— 清零牵动 5 个字段，散着写迟早漏掉一个。
-        if (user.FailedLoginAttempts > 0)
-            ResetFailedAttempts(user);
+        // ── 落库：清失败计数/窗口 + 记 lastLoginAt，一次字段级条件写 ──
+        // 条件 Status == Enabled：若本次登录收尾前账号被并发冻结 / 锁定 / 注销，
+        // 条件不命中（updated == null）→ 不再签票；只 $set 本方法负责的字段，
+        // 与登录并发的角色变更不会被旧快照覆盖。
+        //
+        // 清零只发生在"两个因子都过"的这一刻（与 lastLoginAt、票据同生共死）：
+        // 若在口令一过就清零，反复"口令正确 → 人脸失败"就能永远刷不满 3 次。
+        // 沉睡账号治理的 lastLoginAt 也只记成功登录 —— 人脸没过的尝试不算。
+        var updated = await _userState.CompleteLoginAsync(user.Id, DateTime.UtcNow);
+        if (updated is null)
+        {
+            var fresh = await _userState.ReloadAsync(user.Id);
+            if (fresh is null)
+            {
+                var gone = new ApiResponse { Success = false, Code = BusinessCode.InvalidCredentials, Message = "用户名或密码错误" };
+                await _auditWriter.WriteAsync(user.Id, user.Username, AuditAction.LoginFailed, statusBefore,
+                    requestLog, gone, "N/A", target, AuditResult.Failed, AuditReason.SessionInvalid);
+                return Unauthorized(gone);
+            }
 
-        // ── 沉睡账号治理：记录最后一次成功登录 ──
-        // 为什么记在"登录成功"这一处：它是全系统唯一入口（任何操作都要先拿票据），
-        // 于是"在这写一次"就等于"覆盖全部真实使用"。沉睡判定以本字段为基准，
-        // 漏写会让活跃账号被误判成沉睡 —— 这是本功能最不能出错的地方。
-        // 注意：人脸没过的那次**不算**成功登录，因此不会走到这里，
-        // lastLoginAt 也就不会被一次失败的尝试刷新。
-        user.LastLoginAt = DateTime.UtcNow;
+            if (fresh.Status == UserStatus.Locked && fresh.LockoutEnd.HasValue)
+            {
+                var verdict = TimeGuard.Assess(fresh, TimeGuard.WallNow(), TimeGuard.UptimeMs());
+                return await LockoutRejectionAsync(fresh, verdict, AuditAction.LoginFailed, statusBefore,
+                    requestLog, target, "账号已锁定，请 ", 401);
+            }
 
-        // 上面两条改动合并在一次写入里（而不是各写一次）：
-        // 同一请求内对同一文档的两次 Replace 会白跑一次往返，也更容易在
-        // 未来某次改动中漏掉其中一条。
-        await _db.Users.ReplaceOneAsync(u => u.Id == user.Id, user);
+            var pending = fresh.Status == UserStatus.Pending;
+            var denied = new ApiResponse
+            {
+                Success = false,
+                Code = fresh.Status == UserStatus.Disabled ? BusinessCode.AccountDisabled
+                    : pending ? BusinessCode.PendingApproval : BusinessCode.AccountNotEnabled,
+                Message = fresh.Status == UserStatus.Disabled ? "账号已被冻结，如需恢复请联系用户管理员"
+                    : pending ? "账号待审核，请联系管理员" : "账号状态已变化，请重新登录"
+            };
+            await _auditWriter.WriteAsync(user.Id, user.Username, AuditAction.LoginFailed, statusBefore,
+                requestLog, denied, fresh.Status.ToString(), target, AuditResult.Failed,
+                fresh.Status == UserStatus.Disabled ? AuditReason.AccountDisabled
+                    : pending ? AuditReason.PendingApproval : AuditReason.AccountNotEnabled);
+            return Unauthorized(denied);
+        }
+
+        // 以库内最新文档为准（含并发期间可能已变更的角色等字段）。
+        user = updated;
 
         // 登录成功 → 签发服务端会话票据。
         // 票据是后续所有管理员接口的凭证，也是"普通用户无权查看审计日志"能成立的前提。
