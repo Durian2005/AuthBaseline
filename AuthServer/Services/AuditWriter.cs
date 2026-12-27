@@ -1,3 +1,4 @@
+using System.Net;
 using AuthServer.Models;
 
 namespace AuthServer.Services;
@@ -26,22 +27,70 @@ public sealed class AuditWriter
     private readonly AuditService _audit;
     private readonly IHttpContextAccessor _http;
 
-    public AuditWriter(AuditService audit, IHttpContextAccessor http)
+    /// <summary>
+    /// 可信代理地址白名单（配置 <c>Audit:TrustedProxies</c>）。
+    ///
+    /// 默认**为空**：本项目的部署形态是桌面端 sidecar 直连回环，没有代理，
+    /// 任何请求都能顺手加一个 <c>X-Forwarded-For</c>。旧实现无条件采信它的首段，
+    /// 于是调用方只要伪造这个头，写进审计（并入哈希链）的来源 IP 就全是假的，
+    /// 取证效力被直接抹掉。只有直连方本身是白名单里的代理时才读转发头。
+    /// </summary>
+    private readonly IPAddress[] _trustedProxies;
+
+    public AuditWriter(AuditService audit, IHttpContextAccessor http, IConfiguration configuration)
     {
         _audit = audit;
         _http = http;
+
+        var configured = configuration.GetSection("Audit:TrustedProxies").Get<string[]>()
+                         ?? Array.Empty<string>();
+        var parsed = new List<IPAddress>();
+        foreach (var raw in configured)
+        {
+            if (IPAddress.TryParse((raw ?? string.Empty).Trim(), out var ip))
+                parsed.Add(Normalize(ip));
+            else if (!string.IsNullOrWhiteSpace(raw))
+                Console.WriteLine($"[Audit] 忽略无法解析的可信代理地址: {raw}");
+        }
+        _trustedProxies = parsed.ToArray();
     }
 
-    /** 取调用方 IP。桌面端与浏览器都经本机回环，因此优先读 X-Forwarded-For（若有代理）。 */
+    /** 取调用方 IP。仅当直连方是配置的可信代理时才采信 X-Forwarded-For 的首段。 */
     public string ClientIp()
     {
         var ctx = _http.HttpContext;
         if (ctx is null) return "unknown";
+
+        var remote = ctx.Connection.RemoteIpAddress;
+        if (remote is null) return "unknown";
+
+        if (_trustedProxies.Length == 0 || !IsTrustedProxy(remote))
+            return remote.ToString();
+
         var forwarded = ctx.Request.Headers["X-Forwarded-For"].ToString();
-        if (!string.IsNullOrWhiteSpace(forwarded))
-            return forwarded.Split(',')[0].Trim();
-        return ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        if (string.IsNullOrWhiteSpace(forwarded))
+            return remote.ToString();
+
+        // 只接受能解析成 IP 的首段：转发头是自由文本，不能让它原样进审计（进而进哈希链）。
+        var first = forwarded.Split(',')[0].Trim();
+        return IPAddress.TryParse(first, out var forwardedIp)
+            ? forwardedIp.ToString()
+            : remote.ToString();
     }
+
+    private bool IsTrustedProxy(IPAddress remote)
+    {
+        var normalized = Normalize(remote);
+        foreach (var allowed in _trustedProxies)
+        {
+            if (allowed.Equals(normalized)) return true;
+        }
+        return false;
+    }
+
+    /** IPv4-mapped IPv6（::ffff:127.0.0.1）与 IPv4 视为同一地址。 */
+    private static IPAddress Normalize(IPAddress address)
+        => address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
 
     private string UserAgent()
         => _http.HttpContext?.Request.Headers.UserAgent.ToString() ?? string.Empty;

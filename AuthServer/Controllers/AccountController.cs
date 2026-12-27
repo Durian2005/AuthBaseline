@@ -600,6 +600,36 @@ public class AccountController : AuthControllerBase
 
         var statusBefore = user.Status.ToString();
 
+        // 状态闸门（与登录 / 重置口令同一口径）：被冻结、待审核、仍在锁定期的账号，
+        // 不能靠"还能算出一格链值"来改密 —— 否则冻结与锁定只挡住了登录入口，
+        // 当事人照样能把口令换掉（改完仍登不进，但链已被重写）。
+        // 锁定已到期则放行，成功后的收尾会清掉残余的锁状态。
+        if (user.Status == UserStatus.Pending)
+        {
+            var resp = new ApiResponse { Success = false, Code = BusinessCode.PendingApproval, Message = "账号待审核，暂不能修改密码" };
+            await _auditWriter.WriteAsync(user.Id, user.Username, failAction, statusBefore, requestLog, resp, statusBefore,
+                sanitizedUsername, AuditResult.Failed, AuditReason.PendingApproval);
+            return StatusCode(403, resp);
+        }
+
+        if (user.Status == UserStatus.Disabled)
+        {
+            var resp = new ApiResponse { Success = false, Code = BusinessCode.AccountDisabled, Message = "账号已被禁用，无法修改密码" };
+            await _auditWriter.WriteAsync(user.Id, user.Username, failAction, statusBefore, requestLog, resp, statusBefore,
+                sanitizedUsername, AuditResult.Failed, AuditReason.AccountDisabled);
+            return StatusCode(403, resp);
+        }
+
+        if (user.Status == UserStatus.Locked && user.LockoutEnd.HasValue)
+        {
+            var verdict = TimeGuard.Assess(user, TimeGuard.WallNow(), TimeGuard.UptimeMs());
+            await LogClockDriftIfAnyAsync(user, verdict, "CHANGE_PASSWORD", sanitizedUsername);
+
+            if (verdict.Locked)
+                return await LockoutRejectionAsync(user, verdict, failAction, statusBefore,
+                    requestLog, sanitizedUsername, "账号处于锁定状态，请 ", 423);
+        }
+
         // 本端点**匿名**（没有票据可依）：唯一的身份证明就是"能算出一格仍然有效的链值"。
         // 旧口令明文早已不上网 —— 客户端在本机把它折叠成 x_k 再提交。
 
@@ -695,6 +725,14 @@ public class AccountController : AuthControllerBase
                 rebuildFailed, user.Status.ToString(), sanitizedUsername, AuditResult.Failed, AuditReason.OtpRebuildFailed);
             return StatusCode(500, rebuildFailed);
         }
+
+        // 改密成功 = 口令已换：与重置口令一致，清掉失败计数与锁定/窗口锚点。
+        // 不清的话，之前剩 2 次失败记录时改完密、再错一次就立刻被锁。
+        // 仍走字段级写：只清计数，并且仅在库里仍是 Locked 才恢复 Enabled
+        // （并发期间若被管理员冻结，绝不能被这里改回 Enabled）。
+        await _userState.ClearFailedAttemptsAsync(user.Id);
+        await _userState.UnlockIfLockedAsync(user.Id);
+        user = await _userState.ReloadAsync(user.Id) ?? user;
 
         // 口令已换，旧票据不应再能用。
         // 吊销失败不阻断主流程（AuditService 同思路）：口令已经改成功，

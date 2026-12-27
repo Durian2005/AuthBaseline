@@ -285,14 +285,71 @@ public class FaceIdController : AuthControllerBase
         var statusBefore = user.Status.ToString();
 
         // 禁用与锁定都必须在采脸之前拒绝：锁定账号不该再拿到一次识别机会。
-        if (user.Status != UserStatus.Enabled)
+        if (user.Status == UserStatus.Locked)
         {
-            if (user.Status == UserStatus.Locked)
+            // 锁定到期要自动恢复（与口令登录同一语义）：
+            // 只判 verdict.Locked 就拒绝，会让锁定期已过的账号永远卡在
+            // “账号已锁定，请 0 秒后再试”，既登不进也解不开（管理员不介入的话）。
+            // 恢复走 UserStateStore 的 CAS，未命中就重读重判；
+            // 重读期间若状态被并发改成冻结 / 待审核，由下面的状态闸门按最新状态拒绝。
+            for (var attempt = 0; attempt < 16 && user.Status == UserStatus.Locked; attempt++)
             {
                 var verdict = TimeGuard.Assess(user, TimeGuard.WallNow(), TimeGuard.UptimeMs());
                 await LogClockDriftIfAnyAsync(user, verdict, "FACEID_LOGIN", user.Username);
+
+                if (verdict.Locked || !user.LockoutEnd.HasValue)
+                    return await LockoutRejectionAsync(user, verdict, action, statusBefore, requestLog,
+                        user.Username, "账号已锁定，", 401);
+
+                var unlocked = await _userState.TryAutoUnlockAsync(user);
+                if (unlocked is not null)
+                {
+                    user = unlocked;
+                    statusBefore = UserStatus.Enabled.ToString();
+                    break;
+                }
+
+                var reloaded = await _userState.ReloadAsync(user.Id);
+                if (reloaded is null)
+                {
+                    // 并发注销：按不存在处理，不泄露更多信息。
+                    var gone = new ApiResponse
+                    {
+                        Success = false,
+                        Code = BusinessCode.FaceIdMismatch,
+                        Message = FaceIdCodes.MessageFor(BusinessCode.FaceIdMismatch)
+                    };
+                    await _auditWriter.WriteAsync("anonymous", username, action, "N/A", requestLog, gone,
+                        "N/A", username, AuditResult.Failed, AuditReason.FaceIdMismatch);
+                    return Unauthorized(gone);
+                }
+                user = reloaded;
+                statusBefore = user.Status.ToString();
+            }
+
+            // 并发过强、重试预算用尽仍停在 Locked：按锁定拒绝（fail-closed），
+            // 绝不能带着 Locked 状态继续去采脸。
+            if (user.Status == UserStatus.Locked)
+            {
+                var verdict = TimeGuard.Assess(user, TimeGuard.WallNow(), TimeGuard.UptimeMs());
                 return await LockoutRejectionAsync(user, verdict, action, statusBefore, requestLog,
                     user.Username, "账号已锁定，", 401);
+            }
+        }
+
+        if (user.Status != UserStatus.Enabled)
+        {
+            if (user.Status == UserStatus.Pending)
+            {
+                var pending = new ApiResponse
+                {
+                    Success = false,
+                    Code = BusinessCode.PendingApproval,
+                    Message = "账号待审核，请联系管理员"
+                };
+                await _auditWriter.WriteAsync(user.Id, user.Username, action, statusBefore, requestLog, pending,
+                    statusBefore, user.Username, AuditResult.Failed, AuditReason.PendingApproval);
+                return StatusCode(403, pending);
             }
 
             var disabled = new ApiResponse

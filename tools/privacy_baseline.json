@@ -2,7 +2,7 @@
   "_note": "privacy_scan.py --gate 的已知命中基线。只允许登记逐条核实过的误报或设计内数据，每条必须写 reason。数字变大同样会被判为新增。",
   "_howto": "修掉命中后请顺手删除对应条目；条目不再命中时门禁只告警（stale），不失败。",
   "_self": "本文件自身也会被扫描：reason 里刻意不写完整的邮箱字面量与盘符路径字面量，否则基线文件自己就成了新的命中。",
-  "updatedAt": "2026-10-17",
+  "updatedAt": "2026-12-27",
   "entries": [
     {
       "where": "AuthServer/face-models/LICENSE_yunet.txt",
@@ -69,6 +69,12 @@
       "pattern": "本机绝对路径",
       "count": 1,
       "reason": "文档里的盘符路径占位示例（省略号形式），不是真实用户名路径"
+    },
+    {
+      "where": "tools/state_boundary_probe.py",
+      "pattern": "非回环 IP",
+      "count": 7,
+      "reason": "H3 探针用来伪造 X-Forwarded-For 的 RFC 5737 文档示例网段（TEST-NET-2/TEST-NET-3）虚构地址，非真实主机地址"
     }
   ]
 }
