@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using AuthServer.Models;
 using MongoDB.Bson;
 using MongoDB.Driver;
@@ -79,6 +80,13 @@ public sealed class AuditService
     /// <summary>链首的前置哈希：64 个 0，作为"没有前一条"的确定表示。</summary>
     private static readonly string GenesisHash = new('0', 64);
 
+    /// <summary>
+    /// 合法审计分片名的形状：AuditLogs（旧主集合）/ AuditLogs_yyyyMM / AuditLogs_count / AuditLogs_count_NNNNNN。
+    /// 只做形状检查之外还要与真实集合清单比对（见 <see cref="IsKnownShardAsync"/>）。
+    /// </summary>
+    private static readonly Regex ShardNamePattern =
+        new(@"^AuditLogs(_\d{6}|_count(_\d{6})?)?$", RegexOptions.Compiled);
+
     public AuditService(MongoDbService db, IConfiguration config)
     {
         _db = db;
@@ -125,6 +133,23 @@ public sealed class AuditService
 
     private IMongoCollection<AuditLog> ShardCollection(string shard) =>
         _db.GetAuditShard(shard);
+
+    /// <summary>
+    /// shard 参数是否指向一个真实存在的审计分片（H2 / M3）。
+    ///
+    /// 为什么必须校验：`QueryAsync` 在 `includeArchived == false` 时会把用户传入的
+    /// shard 原样交给 `GetCollection<AuditLog>(shard)`。不设白名单，审计管理员
+    /// 可以借这个参数读取 Users / Sessions 等任意集合（按 AuditLog 结构反序列化，
+    /// 可能报错也可能返回同名字段），越出"审计数据"的边界。
+    /// 校验 = 形状匹配 + 必须出现在当前真实的 AuditLogs* 集合清单里。
+    /// </summary>
+    public async Task<bool> IsKnownShardAsync(string? shard)
+    {
+        if (string.IsNullOrWhiteSpace(shard) || !ShardNamePattern.IsMatch(shard))
+            return false;
+        var names = await _db.ListAuditShardNamesAsync();
+        return names.Contains(shard, StringComparer.Ordinal);
+    }
 
     /* ==================== 哈希链核心 ==================== */
 
@@ -534,6 +559,9 @@ public sealed class AuditService
         }
         else
         {
+            // 纵深防御：即使调用方漏做校验，这里也绝不把任意集合名当分片查询。
+            if (!await IsKnownShardAsync(shard))
+                return (new List<AuditLog>(), 0);
             targets.Add(shard);
         }
         if (targets.Count == 0) return (new List<AuditLog>(), 0);

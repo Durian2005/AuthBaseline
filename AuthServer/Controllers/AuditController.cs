@@ -163,6 +163,21 @@ public class AuditController : ControllerBase
         });
     }
 
+    /// <summary>
+    /// 显式指定 shard 时的白名单闸门：只允许查询真实存在的审计分片。
+    /// 未命中返回 400 并留一条 AUDIT_QUERY 失败审计（可能是在探测非审计集合）。
+    /// </summary>
+    private async Task<IActionResult?> RejectUnknownShardAsync(string? shard, bool includeArchived, User auditor)
+    {
+        if (includeArchived || string.IsNullOrWhiteSpace(shard)) return null;
+        if (await _audit.IsKnownShardAsync(shard)) return null;
+
+        var resp = new ApiResponse { Success = false, Code = BusinessCode.InvalidShard, Message = "未知的审计分片" };
+        await _auditWriter.WriteAsync(auditor.Id, auditor.Username, AuditAction.AuditQuery, "N/A",
+            new { shard }, resp, "N/A", shard, AuditResult.Failed, AuditReason.InvalidShard);
+        return BadRequest(resp);
+    }
+
     /** 分页查询审计日志（完整版，支持按分片、关键词、动作、结果筛选）。 */
     [HttpGet("logs")]
     public async Task<IActionResult> Logs([FromQuery] string? shard,
@@ -172,6 +187,9 @@ public class AuditController : ControllerBase
     {
         var (auditor, deny) = await RequireAuditAsync(AuditAction.AuditAccessDenied, "audit/logs");
         if (deny != null) return deny;
+
+        var shardDeny = await RejectUnknownShardAsync(shard, includeArchived, auditor!);
+        if (shardDeny != null) return shardDeny;
 
         var (items, total) = await _audit.QueryAsync(shard, keyword, action, result, page, pageSize, includeArchived);
 
@@ -316,6 +334,9 @@ public class AuditController : ControllerBase
     {
         var (auditor, deny) = await RequireAuditAsync(AuditAction.AuditAccessDenied, "logs");
         if (deny != null) return deny;
+
+        var shardDeny = await RejectUnknownShardAsync(shard, includeArchived, auditor!);
+        if (shardDeny != null) return shardDeny;
 
         var (items, total) = await _audit.QueryAsync(shard, keyword, action, result, page, pageSize, includeArchived);
 

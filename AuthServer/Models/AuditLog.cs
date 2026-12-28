@@ -478,6 +478,9 @@ public static class AuditReason
     // 完整性
     public const string ChainBroken = "CHAIN_BROKEN";
 
+    /// <summary>审计查询的 shard 参数指向了不存在的分片（可能是试图读取非审计集合）。</summary>
+    public const string InvalidShard = "INVALID_SHARD";
+
     // ---- 时钟背离（配合 AuditAction.ClockAnomaly） ----
 
     /// <summary>

@@ -54,6 +54,9 @@ public static class BusinessCode
 
     /// <summary>触发匿名端点限流（HTTP 429，响应头带 Retry-After）。</summary>
     public const string RateLimited = "RATE_LIMITED";
+
+    /// <summary>审计查询传入了不存在 / 非法的分片名（只允许真实存在的 AuditLogs* 分片）。</summary>
+    public const string InvalidShard = "INVALID_SHARD";
     public const string NotFound = "NOT_FOUND";
     public const string InvalidEmail = "INVALID_EMAIL";
 
