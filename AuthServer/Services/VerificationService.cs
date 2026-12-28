@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using AuthServer.Models;
+using MongoDB.Bson;
 using MongoDB.Driver;
 
 namespace AuthServer.Services;
@@ -126,28 +127,28 @@ public sealed class VerificationService
         var mail = EmailUtil.Normalize(email);
         var now = DateTime.UtcNow;
 
-        // 60 秒重发冷却：仅对"仍然有效且未使用"的验证码生效
+        var code = GenerateCode();
+        var recordId = ObjectId.GenerateNewId().ToString();
+        var gateKey = GateKey(user, purpose);
+
+        // ── 原子占位 60 秒冷却（M2）──
+        // 旧实现是"读最新一条 → 判间隔 → 删旧 → 插新"四步，并发下多个请求同时通过检查，
+        // 各自真正发信并插入多条记录（冷却被绕过、邮件被并行轰炸）。
+        // 占位记录以 (username, purpose) 为主键：只有"无占位或占位已过期"的那一个能领到。
         var latest = await FindLatestAsync(user, purpose, ct);
-        if (latest is not null && latest.ConsumedAt is null && latest.ExpiresAt > now)
+        if (!await TryClaimGateAsync(gateKey, recordId, now, ct))
         {
-            var elapsed = (now - latest.LastSentAt).TotalSeconds;
-            if (elapsed < ResendCooldown.TotalSeconds)
-            {
-                var wait = (int)Math.Ceiling(ResendCooldown.TotalSeconds - elapsed);
-                return new SendCodeResult(false, "RESEND_TOO_SOON",
-                    $"请求过于频繁，请 {wait} 秒后再试。", latest);
-            }
+            var gate = await _db.EmailCodeGates.Find(x => x.Id == gateKey).FirstOrDefaultAsync(ct);
+            var wait = gate is null
+                ? 1
+                : Math.Max(1, (int)Math.Ceiling((gate.BlockUntil - DateTime.UtcNow).TotalSeconds));
+            return new SendCodeResult(false, "RESEND_TOO_SOON",
+                $"请求过于频繁，请 {wait} 秒后再试。", latest);
         }
 
-        // 同一账号同一用途只保留一个有效验证码，旧的直接作废
-        await _db.EmailCodes.DeleteManyAsync(
-            Builders<EmailCode>.Filter.And(
-                Builders<EmailCode>.Filter.Eq(x => x.Username, user),
-                Builders<EmailCode>.Filter.Eq(x => x.Purpose, purpose)), ct);
-
-        var code = GenerateCode();
         var record = new EmailCode
         {
+            Id = recordId,
             Username = user,
             Email = mail,
             Purpose = purpose,
@@ -158,7 +159,21 @@ public sealed class VerificationService
             LastSentAt = now
         };
 
-        await _db.EmailCodes.InsertOneAsync(record, cancellationToken: ct);
+        try
+        {
+            // 同一账号同一用途只保留一个有效验证码，旧的直接作废
+            await _db.EmailCodes.DeleteManyAsync(
+                Builders<EmailCode>.Filter.And(
+                    Builders<EmailCode>.Filter.Eq(x => x.Username, user),
+                    Builders<EmailCode>.Filter.Eq(x => x.Purpose, purpose)), ct);
+
+            await _db.EmailCodes.InsertOneAsync(record, cancellationToken: ct);
+        }
+        catch
+        {
+            await ReleaseGateAsync(gateKey, recordId, ct);
+            throw;
+        }
 
         try
         {
@@ -166,8 +181,10 @@ public sealed class VerificationService
         }
         catch (Exception ex)
         {
-            // 发信失败就把记录清掉，避免用户拿到一个"永远不会到达"的验证码却还在等
+            // 发信失败就把记录清掉，避免用户拿到一个"永远不会到达"的验证码却还在等；
+            // 同时释放冷却占位，允许立即重试。
             await _db.EmailCodes.DeleteOneAsync(x => x.Id == record.Id, ct);
+            await ReleaseGateAsync(gateKey, recordId, ct);
             Console.WriteLine($"[Email] 发送失败：{ex.Message}");
             return new SendCodeResult(false, "EMAIL_SEND_FAILED",
                 "验证码发送失败，请稍后重试或联系管理员。");
@@ -191,58 +208,152 @@ public sealed class VerificationService
         if (string.IsNullOrWhiteSpace(input))
             return new VerifyCodeResult(false, "CODE_REQUIRED", "请输入邮箱验证码。");
 
-        var record = await FindLatestAsync(user, purpose, ct);
-        if (record is null)
-            return new VerifyCodeResult(false, "CODE_INVALID", "验证码无效，请重新获取。");
-
-        if (record.ConsumedAt is not null)
-            return new VerifyCodeResult(false, "CODE_USED", "该验证码已使用，请重新获取。");
-
-        if (record.ExpiresAt <= DateTime.UtcNow)
-            return new VerifyCodeResult(false, "CODE_EXPIRED", "验证码已过期，请重新获取。");
-
-        if (!string.IsNullOrEmpty(expectedEmail)
-            && !string.Equals(record.Email, EmailUtil.Normalize(expectedEmail), StringComparison.Ordinal))
+        for (var spin = 0; spin < 8; spin++)
         {
-            return new VerifyCodeResult(false, "EMAIL_MISMATCH", "验证码与所填邮箱不一致，请重新获取。");
-        }
+            var now = DateTime.UtcNow;
+            var record = await FindLatestAsync(user, purpose, ct);
+            if (record is null)
+                return new VerifyCodeResult(false, "CODE_INVALID", "验证码无效，请重新获取。");
 
-        if (record.Attempts >= MaxAttempts)
-        {
-            await ConsumeAsync(record, ct);
-            return new VerifyCodeResult(false, "CODE_TOO_MANY_ATTEMPTS", "验证码错误次数过多，请重新获取。");
-        }
+            if (record.ConsumedAt is not null)
+                return new VerifyCodeResult(false, "CODE_USED", "该验证码已使用，请重新获取。");
 
-        // 先落库计数再比对：即使中途异常，也不会出现"可以无限次尝试"的窗口
-        var attempts = record.Attempts + 1;
-        await _db.EmailCodes.UpdateOneAsync(
-            Builders<EmailCode>.Filter.Eq(x => x.Id, record.Id),
-            Builders<EmailCode>.Update.Set(x => x.Attempts, attempts),
-            cancellationToken: ct);
-        record.Attempts = attempts;
+            if (record.ExpiresAt <= now)
+                return new VerifyCodeResult(false, "CODE_EXPIRED", "验证码已过期，请重新获取。");
 
-        if (!BCrypt.Net.BCrypt.Verify(input, record.CodeHash))
-        {
-            var left = MaxAttempts - attempts;
-            if (left <= 0)
+            if (!string.IsNullOrEmpty(expectedEmail)
+                && !string.Equals(record.Email, EmailUtil.Normalize(expectedEmail), StringComparison.Ordinal))
             {
-                await ConsumeAsync(record, ct);
+                return new VerifyCodeResult(false, "EMAIL_MISMATCH", "验证码与所填邮箱不一致，请重新获取。");
+            }
+
+            if (record.Attempts >= MaxAttempts)
+            {
+                // 这里**不提前核销**：attempts 到 5 只可能是第 5 次尝试已占位但尚未完成比对。
+                // 由那个持位者决定结果（正确 → 核销成功；错误 → 它自己 TryConsumeAsync）。
+                // 若在这里抢先核销，会误杀并发提交的**正确**第 5 次尝试（已实测复现）。
                 return new VerifyCodeResult(false, "CODE_TOO_MANY_ATTEMPTS", "验证码错误次数过多，请重新获取。");
             }
-            return new VerifyCodeResult(false, "CODE_MISMATCH", $"验证码错误，还可尝试 {left} 次。");
+
+            // 原子占一次尝试（M2）：条件同时钉住"未消费 / 未过期 / 次数未满"，用 $inc 递增。
+            // 旧实现是"读 attempts → 无条件 Set 成 attempts+1"：并发提交互相覆盖，
+            // 实际尝试次数能超过 MaxAttempts（并发猜码略超上限）。
+            var claimed = await _db.EmailCodes.FindOneAndUpdateAsync(
+                Builders<EmailCode>.Filter.And(
+                    Builders<EmailCode>.Filter.Eq(x => x.Id, record.Id),
+                    Builders<EmailCode>.Filter.Eq(x => x.ConsumedAt, (DateTime?)null),
+                    Builders<EmailCode>.Filter.Gt(x => x.ExpiresAt, now),
+                    Builders<EmailCode>.Filter.Lt(x => x.Attempts, MaxAttempts)),
+                Builders<EmailCode>.Update.Inc(x => x.Attempts, 1),
+                new FindOneAndUpdateOptions<EmailCode> { ReturnDocument = ReturnDocument.After },
+                ct);
+
+            if (claimed is null)
+                continue; // 并发状态已变（被消费 / 被替换 / 次数到顶）：重读后按最新状态分类
+
+            if (!BCrypt.Net.BCrypt.Verify(input, claimed.CodeHash))
+            {
+                if (claimed.Attempts >= MaxAttempts)
+                {
+                    await TryConsumeAsync(claimed, ct);
+                    return new VerifyCodeResult(false, "CODE_TOO_MANY_ATTEMPTS", "验证码错误次数过多，请重新获取。");
+                }
+                var left = MaxAttempts - claimed.Attempts;
+                return new VerifyCodeResult(false, "CODE_MISMATCH", $"验证码错误，还可尝试 {left} 次。");
+            }
+
+            // 正确码也要原子核销：条件 consumedAt == null，只有第一个置位者成功。
+            // 旧实现是无条件 UpdateOne(Set consumedAt)，并发提交同一个正确码会双双通过。
+            var consumed = await _db.EmailCodes.FindOneAndUpdateAsync(
+                Builders<EmailCode>.Filter.And(
+                    Builders<EmailCode>.Filter.Eq(x => x.Id, claimed.Id),
+                    Builders<EmailCode>.Filter.Eq(x => x.ConsumedAt, (DateTime?)null)),
+                Builders<EmailCode>.Update.Set(x => x.ConsumedAt, DateTime.UtcNow),
+                new FindOneAndUpdateOptions<EmailCode> { ReturnDocument = ReturnDocument.After },
+                ct);
+
+            if (consumed is null)
+                return new VerifyCodeResult(false, "CODE_USED", "该验证码已使用，请重新获取。");
+
+            await ReleaseGateAsync(GateKey(user, purpose), consumed.Id, ct);
+            return new VerifyCodeResult(true, "OK", "验证码校验通过。", consumed);
         }
 
-        await ConsumeAsync(record, ct);
-        return new VerifyCodeResult(true, "OK", "验证码校验通过。", record);
+        return new VerifyCodeResult(false, "CODE_INVALID", "验证码无效，请重新获取。");
     }
 
-    private async Task ConsumeAsync(EmailCode record, CancellationToken ct)
+    /// <summary>原子核销：仅当仍是未消费态时置 consumedAt，并释放该记录持有的发码冷却占位。</summary>
+    private async Task<bool> TryConsumeAsync(EmailCode record, CancellationToken ct)
     {
-        record.ConsumedAt = DateTime.UtcNow;
-        await _db.EmailCodes.UpdateOneAsync(
-            Builders<EmailCode>.Filter.Eq(x => x.Id, record.Id),
-            Builders<EmailCode>.Update.Set(x => x.ConsumedAt, record.ConsumedAt),
+        var consumed = await _db.EmailCodes.FindOneAndUpdateAsync(
+            Builders<EmailCode>.Filter.And(
+                Builders<EmailCode>.Filter.Eq(x => x.Id, record.Id),
+                Builders<EmailCode>.Filter.Eq(x => x.ConsumedAt, (DateTime?)null)),
+            Builders<EmailCode>.Update.Set(x => x.ConsumedAt, DateTime.UtcNow),
+            new FindOneAndUpdateOptions<EmailCode> { ReturnDocument = ReturnDocument.After },
+            ct);
+
+        if (consumed is null) return false;
+        await ReleaseGateAsync(GateKey(record.Username, record.Purpose), consumed.Id, ct);
+        return true;
+    }
+
+    /// <summary>发码冷却占位键：用户名已小写规范化，单元分隔符避免与用户名/用途拼接歧义。</summary>
+    private static string GateKey(string user, string purpose) => user + "\u001f" + purpose;
+
+    /// <summary>
+    /// 领取发码冷却占位：仅当占位不存在或已过期时成功；并发抢输返回 false。
+    /// 用"条件 UpdateOne → 不存在则 InsertOne（_id 唯一约束兜底）"实现，不依赖 upsert 的异常形态。
+    /// </summary>
+    private async Task<bool> TryClaimGateAsync(string gateKey, string recordId, DateTime now, CancellationToken ct)
+    {
+        var until = now.Add(ResendCooldown);
+        var updated = await _db.EmailCodeGates.UpdateOneAsync(
+            Builders<EmailCodeGate>.Filter.And(
+                Builders<EmailCodeGate>.Filter.Eq(x => x.Id, gateKey),
+                Builders<EmailCodeGate>.Filter.Lte(x => x.BlockUntil, now)),
+            Builders<EmailCodeGate>.Update
+                .Set(x => x.BlockUntil, until)
+                .Set(x => x.RecordId, recordId),
             cancellationToken: ct);
+
+        if (updated.MatchedCount == 1) return true;
+
+        // 没更新到：要么仍在冷却，要么文档还不存在。
+        var exists = await _db.EmailCodeGates.Find(x => x.Id == gateKey).FirstOrDefaultAsync(ct);
+        if (exists is not null) return false;
+
+        try
+        {
+            await _db.EmailCodeGates.InsertOneAsync(new EmailCodeGate
+            {
+                Id = gateKey,
+                BlockUntil = until,
+                RecordId = recordId
+            }, cancellationToken: ct);
+            return true;
+        }
+        catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
+        {
+            return false; // 并发请求抢先插入了同一键的占位
+        }
+    }
+
+    /// <summary>释放发码冷却占位：只删"仍由这条验证码持有"的那份，绝不误删后来的占位。</summary>
+    private async Task ReleaseGateAsync(string gateKey, string recordId, CancellationToken ct)
+    {
+        try
+        {
+            await _db.EmailCodeGates.DeleteOneAsync(
+                Builders<EmailCodeGate>.Filter.And(
+                    Builders<EmailCodeGate>.Filter.Eq(x => x.Id, gateKey),
+                    Builders<EmailCodeGate>.Filter.Eq(x => x.RecordId, recordId)),
+                ct);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[Email] 释放发码冷却占位失败（不影响主流程）: {ex.Message}");
+        }
     }
 
     private async Task<EmailCode?> FindLatestAsync(string username, string purpose, CancellationToken ct)

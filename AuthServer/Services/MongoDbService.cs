@@ -10,6 +10,7 @@ public class MongoDbService
     private readonly IMongoCollection<User> _users;
     private readonly IMongoCollection<AuditLog> _auditLogs;
     private readonly IMongoCollection<EmailCode> _emailCodes;
+    private readonly IMongoCollection<EmailCodeGate> _emailCodeGates;
     private readonly IMongoCollection<Session> _sessions;
     private readonly IMongoCollection<AuditChainHead> _auditChainHeads;
     private readonly IMongoCollection<FaceTemplate> _faceTemplates;
@@ -40,6 +41,7 @@ public class MongoDbService
         _users = _database.GetCollection<User>("Users");
         _auditLogs = _database.GetCollection<AuditLog>("AuditLogs");
         _emailCodes = _database.GetCollection<EmailCode>("EmailCodes");
+        _emailCodeGates = _database.GetCollection<EmailCodeGate>("EmailCodeGates");
         _sessions = _database.GetCollection<Session>("Sessions");
         _auditChainHeads = _database.GetCollection<AuditChainHead>("AuditChainHeads");
         _faceTemplates = _database.GetCollection<FaceTemplate>("FaceTemplates");
@@ -105,6 +107,11 @@ public class MongoDbService
                 .Ascending(x => x.Username)
                 .Ascending(x => x.Purpose);
             _emailCodes.Indexes.CreateOne(new CreateIndexModel<EmailCode>(lookupKeys));
+
+            // 发码冷却占位：blockUntil 到点自动清理（占位过期后即可重新发码）
+            _emailCodeGates.Indexes.CreateOne(new CreateIndexModel<EmailCodeGate>(
+                Builders<EmailCodeGate>.IndexKeys.Ascending(x => x.BlockUntil),
+                new CreateIndexOptions { ExpireAfter = TimeSpan.Zero, Name = "ttl_gate_block_until" }));
         }
         catch (Exception ex)
         {
@@ -484,6 +491,9 @@ public class MongoDbService
     public IMongoCollection<User> Users => _users;
     public IMongoCollection<AuditLog> AuditLogs => _auditLogs;
     public IMongoCollection<EmailCode> EmailCodes => _emailCodes;
+
+    /// <summary>发码冷却占位（并发互斥用，见 <see cref="EmailCodeGate"/>）。</summary>
+    public IMongoCollection<EmailCodeGate> EmailCodeGates => _emailCodeGates;
     public IMongoCollection<Session> Sessions => _sessions;
     public IMongoCollection<AuditChainHead> AuditChainHeads => _auditChainHeads;
 

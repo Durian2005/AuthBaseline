@@ -152,6 +152,9 @@ def send_reset_code(probe_db, username, email):
     连发好几张码。清掉记录等于"就当上一次是十分钟前发的"——测的是链重建，不是冷却。
     """
     probe_db["EmailCodes"].delete_many({"username": username})
+    # 并发修复 M2 后，60 秒冷却由独立的咽位集合强制（删 EmailCodes 已不能绕过）；
+    # 清掉咽位等价于“上一次是十分钟前发的”，让本探针能连续申请多张码。
+    probe_db["EmailCodeGates"].delete_many({})
     st, b = http_call(BASE, "POST", "/api/auth/send-email-code",
                       {"username": username, "email": email, "purpose": "RESET"})
     if st != 200:
