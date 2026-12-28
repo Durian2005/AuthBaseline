@@ -57,6 +57,9 @@ public static class BusinessCode
 
     /// <summary>审计查询传入了不存在 / 非法的分片名（只允许真实存在的 AuditLogs* 分片）。</summary>
     public const string InvalidShard = "INVALID_SHARD";
+
+    /// <summary>请求字段超出长度上限或格式校验失败（模型校验统一响应）。</summary>
+    public const string InvalidField = "INVALID_FIELD";
     public const string NotFound = "NOT_FOUND";
     public const string InvalidEmail = "INVALID_EMAIL";
 

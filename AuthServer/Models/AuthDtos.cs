@@ -1,14 +1,20 @@
+using System.ComponentModel.DataAnnotations;
+
 namespace AuthServer.Models;
 
 public class RegisterRequest
 {
+        [StringLength(RequestLimits.Username)]
     public string Username { get; set; } = string.Empty;
+        [StringLength(RequestLimits.Password)]
     public string Password { get; set; } = string.Empty;
 
     /// <summary>注册时绑定的邮箱（邮件功能启用时必填）。</summary>
+        [StringLength(RequestLimits.Email)]
     public string Email { get; set; } = string.Empty;
 
     /// <summary>发送到上述邮箱的 6 位验证码，用于证明邮箱归属。</summary>
+        [StringLength(RequestLimits.EmailCode)]
     public string Code { get; set; } = string.Empty;
 }
 
@@ -19,8 +25,11 @@ public class RegisterRequest
 /// </summary>
 public class SendEmailCodeRequest
 {
+        [StringLength(RequestLimits.Purpose)]
     public string Purpose { get; set; } = string.Empty;
+        [StringLength(RequestLimits.Username)]
     public string Username { get; set; } = string.Empty;
+        [StringLength(RequestLimits.Email)]
     public string Email { get; set; } = string.Empty;
 }
 
@@ -30,14 +39,19 @@ public class SendEmailCodeRequest
 /// </summary>
 public class ResetPasswordRequest
 {
+        [StringLength(RequestLimits.Username)]
     public string Username { get; set; } = string.Empty;
+        [StringLength(RequestLimits.Email)]
     public string Email { get; set; } = string.Empty;
+        [StringLength(RequestLimits.EmailCode)]
     public string Code { get; set; } = string.Empty;
+        [StringLength(RequestLimits.Password)]
     public string NewPassword { get; set; } = string.Empty;
 }
 
 public class LoginRequest
 {
+        [StringLength(RequestLimits.Username)]
     public string Username { get; set; } = string.Empty;
 
     // P8：这里原本是 `Password`（口令明文，旧路径唯一的第一因子），已删除。
@@ -52,12 +66,14 @@ public class LoginRequest
     /// ⚠️ 反序列化保持宽松：旧客户端若还带着 `password` 字段，会被静默忽略，
     ///    登录失败于"没带 otpCode"这条 400 上 —— 报错指向真正的原因，而不是"未知字段"。
     /// </summary>
+        [StringLength(RequestLimits.OtpCode)]
     public string? OtpCode { get; set; }
 
     /// <summary>
     /// 挑战端点签发的一次性凭据。链值路径**必须**带上：
     /// 它绑定用户名与 TTL，使"十分钟前算好的格"和"替别人提交"都失效。
     /// </summary>
+        [StringLength(RequestLimits.Token)]
     public string? ChallengeToken { get; set; }
 
     /// <summary>
@@ -71,6 +87,7 @@ public class LoginRequest
 
 public class ChangePasswordRequest
 {
+        [StringLength(RequestLimits.Username)]
     public string Username { get; set; } = string.Empty;
 
     // P8：这里原本是 `OldPassword`（旧口令明文），已删除。
@@ -80,6 +97,7 @@ public class ChangePasswordRequest
     /// 旧凭据的链值（<c>x_k</c>，Base64）。**P8 起是唯一的身份证明**：
     /// 本端点匿名，只能靠"算得出一格仍然有效的链值"证明你是本人。
     /// </summary>
+        [StringLength(RequestLimits.OtpCode)]
     public string? OldOtpCode { get; set; }
 
     /// <summary>
@@ -88,26 +106,34 @@ public class ChangePasswordRequest
     /// 与登录一样必须带：它绑定用户名与 TTL，使"十分钟前算好的格"和"替别人改密"都失效。
     /// 本端点**匿名**（没有票据可依），所以这张挑战是"这组参数是此刻为你签发的"唯一凭据。
     /// </summary>
+        [StringLength(RequestLimits.Token)]
     public string? OldChallengeToken { get; set; }
 
+        [StringLength(RequestLimits.Password)]
     public string NewPassword { get; set; } = string.Empty;
 }
 
 public class ApproveRequest
 {
+        [StringLength(RequestLimits.Username)]
     public string Username { get; set; } = string.Empty;
+        [StringLength(RequestLimits.Username)]
     public string AdminUsername { get; set; } = string.Empty;
 }
 
 public class UnlockRequest
 {
+        [StringLength(RequestLimits.Username)]
     public string Username { get; set; } = string.Empty;
+        [StringLength(RequestLimits.Username)]
     public string AdminUsername { get; set; } = string.Empty;
 }
 
 public class DeleteUserRequest
 {
+        [StringLength(RequestLimits.Username)]
     public string Username { get; set; } = string.Empty;
+        [StringLength(RequestLimits.Username)]
     public string AdminUsername { get; set; } = string.Empty;
 }
 
@@ -121,13 +147,16 @@ public class DeleteUserRequest
 /// </summary>
 public class FreezeUserRequest
 {
+        [StringLength(RequestLimits.Username)]
     public string Username { get; set; } = string.Empty;
+        [StringLength(RequestLimits.Username)]
     public string AdminUsername { get; set; } = string.Empty;
 
     /// <summary>
     /// 冻结原因（可空）。治理动作应当能回答"为什么把他关了"，
     /// 留一个自由填写的位置比只记一个布尔值更有用。
     /// </summary>
+        [StringLength(RequestLimits.Reason)]
     public string Reason { get; set; } = string.Empty;
 }
 
@@ -142,13 +171,16 @@ public class FreezeUserRequest
 /// </summary>
 public class CreateAccountRequest
 {
+        [StringLength(RequestLimits.Username)]
     public string Username { get; set; } = string.Empty;
+        [StringLength(RequestLimits.Password)]
     public string Password { get; set; } = string.Empty;
 
     /// <summary>
     /// 目标角色：User（普通用户）/ UserAdmin（用户管理员）/ AuditAdmin（审计管理员）。
     /// 刻意不接受 Admin —— 不允许管理员自我复制。
     /// </summary>
+        [StringLength(RequestLimits.Role)]
     public string Role { get; set; } = string.Empty;
 
     /// <summary>
@@ -156,6 +188,7 @@ public class CreateAccountRequest
     /// 填写 ⇒ 与自助注册用同一套格式校验与唯一性校验，但**不发验证码**，
     /// 直接置 EmailVerified=true（管理员代填视为已验证）；随后即可用「忘记密码」。
     /// </summary>
+        [StringLength(RequestLimits.Email)]
     public string Email { get; set; } = string.Empty;
 
     /// <summary>
@@ -168,6 +201,7 @@ public class CreateAccountRequest
     /// 它只能用于**签发时绑定的那个用途与那个目标**，用一次即作废，
     /// 有效期见 <see cref="AuthServer.Services.Otp.OtpOptions.ConfirmTtlSeconds"/>。
     /// </summary>
+        [StringLength(RequestLimits.Token)]
     public string? ConfirmToken { get; set; }
 }
 
@@ -177,9 +211,11 @@ public class CreateAccountRequest
 /// </summary>
 public class SetRoleRequest
 {
+        [StringLength(RequestLimits.Username)]
     public string Username { get; set; } = string.Empty;
 
     /// <summary>目标角色：User / UserAdmin / AuditAdmin（不接受 Admin）。</summary>
+        [StringLength(RequestLimits.Role)]
     public string Role { get; set; } = string.Empty;
 
     /// <summary>
@@ -192,6 +228,7 @@ public class SetRoleRequest
     /// 它只能用于**签发时绑定的那个用途与那个目标**，用一次即作废，
     /// 有效期见 <see cref="AuthServer.Services.Otp.OtpOptions.ConfirmTtlSeconds"/>。
     /// </summary>
+        [StringLength(RequestLimits.Token)]
     public string? ConfirmToken { get; set; }
 }
 
@@ -216,15 +253,18 @@ public class BatchRequest
     /// 动作名，取值见 <c>UserAdminController.BatchAction</c>：
     /// approve / unlock / freeze / delete / reset-face / set-role。
     /// </summary>
+        [StringLength(RequestLimits.Role)]
     public string Action { get; set; } = string.Empty;
 
     /// <summary>目标账号用户名清单。去空白、去重、转小写后执行。</summary>
     public List<string> Usernames { get; set; } = new();
 
     /// <summary>冻结原因（仅 freeze 使用，可空）。</summary>
+        [StringLength(RequestLimits.Reason)]
     public string Reason { get; set; } = string.Empty;
 
     /// <summary>目标角色（仅 set-role 使用）。</summary>
+        [StringLength(RequestLimits.Role)]
     public string Role { get; set; } = string.Empty;
 
     /// <summary>

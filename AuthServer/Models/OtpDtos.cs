@@ -1,3 +1,5 @@
+using System.ComponentModel.DataAnnotations;
+
 namespace AuthServer.Models;
 
 /**
@@ -13,6 +15,7 @@ namespace AuthServer.Models;
 /// <summary>登录第一步的请求：只要一个用户名。</summary>
 public class OtpChallengeRequest
 {
+    [StringLength(RequestLimits.Username)]
     public string Username { get; set; } = string.Empty;
 }
 
@@ -81,9 +84,11 @@ public class OtpChallengeResponse
 public class OtpNextChain
 {
     /// <summary>新链种子（客户端用 CSPRNG 生成，32 位 Base32）。换种子等于换盐。</summary>
+    [StringLength(RequestLimits.ChainSeed)]
     public string R { get; set; } = string.Empty;
 
     /// <summary>新链链头 <c>x_N</c>（Base64，32 字节）。由同一口令 + 新种子派生。</summary>
+    [StringLength(RequestLimits.ChainHead)]
     public string Head { get; set; } = string.Empty;
 }
 
@@ -101,6 +106,7 @@ public class OtpNextChain
 public class OtpReconfirmRequest
 {
     /// <summary>用途，取值见 OtpConfirmPurpose（create-account / set-role / 四个 face*）。</summary>
+    [StringLength(RequestLimits.Purpose)]
     public string Purpose { get; set; } = string.Empty;
 
     /// <summary>
@@ -110,9 +116,11 @@ public class OtpReconfirmRequest
     ///
     /// 四个 face* 用途可省略（默认本人）。省略与显式传本人都等价，因为最后都要过 Norm。
     /// </summary>
+    [StringLength(RequestLimits.Username)]
     public string? Target { get; set; }
 
     /// <summary>链值 <c>x_k</c>（Base64，32 字节）。**这是凭据，永远不进日志**。</summary>
+    [StringLength(RequestLimits.OtpCode)]
     public string OtpCode { get; set; } = string.Empty;
 }
 

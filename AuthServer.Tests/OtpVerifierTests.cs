@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using AuthServer.Models;
 using AuthServer.Services.Otp;
 using Xunit;
 
@@ -365,6 +366,20 @@ public class OtpVerifierTests
     [InlineData("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PX=", false)]        // 带填充不算（客户端不该带）
     public void IsWellFormedSeed_ShapeOnly(string? seed, bool expected) =>
         Assert.Equal(expected, OtpVerifier.IsWellFormedSeed(seed));
+
+    /// <summary>
+    /// TryDecode 的长度上界（M7）：正常 44 字符链值可解，超长输入直接拒绝 ——
+    /// 不设上界时会按输入长度分配解码缓冲，超大输入会放大内存占用。
+    /// </summary>
+    [Fact]
+    public void TryDecode_RejectsOversizedInput()
+    {
+        var encoded = OtpVerifier.Encode(new byte[32]);
+        Assert.Equal(32, OtpVerifier.TryDecode(encoded)?.Length);
+
+        Assert.Null(OtpVerifier.TryDecode(new string('A', RequestLimits.OtpCode + 1)));
+        Assert.Null(OtpVerifier.TryDecode(new string('A', 100_000)));
+    }
 
     /// <summary>链长小于 2 建不出能用的链（N=1 时初始 k=0，一建出来就是死的），应当直接拒绝。</summary>
     [Fact]

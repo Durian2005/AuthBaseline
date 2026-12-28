@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using AuthServer.Models;
 
 namespace AuthServer.Services.Otp;
 
@@ -304,6 +305,11 @@ public static class OtpVerifier
     public static byte[]? TryDecode(string? text)
     {
         if (string.IsNullOrEmpty(text))
+            return null;
+
+        // 长度上界（M7）：正常链值只有 44 字符；不设上界时按 text.Length 分配的缓冲
+        // 会被超大输入直接放大（内存放大 + 不必要的 TryFromBase64String 扫描）。
+        if (text.Length > RequestLimits.OtpCode)
             return null;
 
         // 上界：Base64 每 4 字符解出 3 字节。多给 4 字节余量，避免把长度算式写死在两处。

@@ -3,6 +3,7 @@ using System.Threading.RateLimiting;
 using AuthServer.Models;
 using AuthServer.Services;
 using AuthServer.Services.Face;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 
 // 本程序集只跑 Windows：它是 Tauri 壳的桌面端 sidecar，发布目标固定为 win-x64，
@@ -45,6 +46,13 @@ public class Program
             return AuthServer.Services.FaceId.FaceIdCaptureCli.Run(args);
 
         var builder = WebApplication.CreateBuilder(args);
+
+        // 请求体硬上限（M7）：所有合法请求都是小 JSON（最大是批量处置的 200 个用户名），
+        // 1 MiB 足够；不设时 Kestrel 默认 30 MB，超大请求体会被整段读入内存。
+        builder.Services.Configure<Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions>(options =>
+        {
+            options.Limits.MaxRequestBodySize = 1024 * 1024;
+        });
 
         // 本地覆盖配置：appsettings.Local.json 已在 .gitignore 中，
         // 适合放 SMTP 授权码这类"只属于本机、绝不能进版本库"的敏感项。
@@ -290,6 +298,18 @@ public class Program
         // 用工厂复用上面那个单例，避免出现第二个持有集合句柄的实例。
         builder.Services.AddSingleton<AuthServer.Services.IUserDataPurger>(sp =>
             sp.GetRequiredService<AuthServer.Services.Otp.OtpChainStore>());
+
+        // 模型校验失败（如 DTO 字段超长）统一回 ApiResponse 信封，而不是默认的 ProblemDetails：
+        // 前端只认识 { success, code, message } 这一套，混入第二种形状会让提示退化成 HTTP 400。
+        builder.Services.Configure<ApiBehaviorOptions>(options =>
+        {
+            options.InvalidModelStateResponseFactory = _ => new BadRequestObjectResult(new ApiResponse
+            {
+                Success = false,
+                Code = BusinessCode.InvalidField,
+                Message = "请求字段超出长度上限或格式不合法"
+            });
+        });
 
         // ── CORS：只放行已知前端来源（H2）──
         // 旧策略 AllowAnyOrigin() 等于对回环 API 全开放：任意网页都能跨源调用本机接口

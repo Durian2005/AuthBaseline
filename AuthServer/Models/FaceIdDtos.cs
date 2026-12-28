@@ -1,3 +1,5 @@
+using System.ComponentModel.DataAnnotations;
+
 namespace AuthServer.Models;
 
 /**
@@ -21,6 +23,7 @@ namespace AuthServer.Models;
 /// </summary>
 public class FaceIdLoginRequest
 {
+    [StringLength(RequestLimits.Username)]
     public string Username { get; set; } = string.Empty;
 }
 
@@ -41,6 +44,7 @@ public class FaceIdConfirmRequest
     /// 它只能用于**签发时绑定的那个用途与那个目标**，用一次即作废，
     /// 有效期见 <see cref="AuthServer.Services.Otp.OtpOptions.ConfirmTtlSeconds"/>。
     /// </summary>
+    [StringLength(RequestLimits.Token)]
     public string? ConfirmToken { get; set; }
 }
 

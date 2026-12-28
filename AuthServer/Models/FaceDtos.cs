@@ -1,3 +1,5 @@
+using System.ComponentModel.DataAnnotations;
+
 namespace AuthServer.Models;
 
 /**
@@ -41,6 +43,7 @@ public class FaceChallengeResponse
 /// <summary>登录第二阶段：提交人脸验证。只需挑战 token，画面由服务端自己采。</summary>
 public class FaceVerifyRequest
 {
+    [StringLength(RequestLimits.Token)]
     public string ChallengeToken { get; set; } = string.Empty;
 }
 
@@ -63,6 +66,7 @@ public class FaceEnrollRequest
     /// 它只能用于**签发时绑定的那个用途与那个目标**，用一次即作废，
     /// 有效期见 <see cref="AuthServer.Services.Otp.OtpOptions.ConfirmTtlSeconds"/>。
     /// </summary>
+    [StringLength(RequestLimits.Token)]
     public string? ConfirmToken { get; set; }
 }
 
@@ -76,6 +80,7 @@ public class FaceEnrollRequest
 public class FaceEnrollCompleteRequest
 {
     /// <summary>第一步 <c>POST face/enroll</c> 返回的一次性挑战 token。</summary>
+    [StringLength(RequestLimits.Token)]
     public string ChallengeToken { get; set; } = string.Empty;
 }
 
@@ -92,6 +97,7 @@ public class FaceDeleteRequest
     /// 它只能用于**签发时绑定的那个用途与那个目标**，用一次即作废，
     /// 有效期见 <see cref="AuthServer.Services.Otp.OtpOptions.ConfirmTtlSeconds"/>。
     /// </summary>
+    [StringLength(RequestLimits.Token)]
     public string? ConfirmToken { get; set; }
 }
 
@@ -127,5 +133,6 @@ public class FaceStatusResponse
 public class ResetFaceRequest
 {
     /// <summary>目标账号用户名。</summary>
+    [StringLength(RequestLimits.Username)]
     public string Username { get; set; } = string.Empty;
 }
