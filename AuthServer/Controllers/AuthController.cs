@@ -3,6 +3,7 @@ using AuthServer.Services;
 using AuthServer.Services.Face;
 using AuthServer.Services.Otp;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using MongoDB.Driver;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -139,6 +140,7 @@ public class AuthController : AuthControllerBase
      * 就不会往下走到计次逻辑里 —— 否则一个写错的客户端会把自己主子的账号锁掉。
      */
     [HttpPost("login")]
+    [EnableRateLimiting(RateLimitPolicies.Login)]
     public async Task<IActionResult> Login([FromBody] LoginRequest req)
     {
         var sanitizedUsername = Norm(req.Username);
@@ -691,6 +693,7 @@ public class AuthController : AuthControllerBase
      * 一旦允许前端上送特征，攻击者就能不碰摄像头、直接 POST 一个向量。详见设计文档 §四。
      */
     [HttpPost("login/face")]
+    [EnableRateLimiting(RateLimitPolicies.LoginFace)]
     public async Task<IActionResult> LoginFace([FromBody] FaceVerifyRequest req)
     {
         var (user, action, error) = await _face.BeginVerifyAsync(req.ChallengeToken);
@@ -887,6 +890,7 @@ public class AuthController : AuthControllerBase
      * （FACE_LOGIN_REQUIRED，已在签发挑战那一步记过）。
      */
     [HttpGet("face/preview")]
+    [EnableRateLimiting(RateLimitPolicies.FacePreview)]
     public IActionResult FacePreview([FromQuery] string? token)
     {
         if (!_preview.IsOpen(token))

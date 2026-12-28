@@ -3,6 +3,7 @@ using AuthServer.Models;
 using AuthServer.Services;
 using AuthServer.Services.Otp;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using MongoDB.Driver;
 
 namespace AuthServer.Controllers;
@@ -64,6 +65,7 @@ public class OtpController : AuthControllerBase
      * 与 challengeToken 一起交给 <c>POST /api/auth/login</c>。
      */
     [HttpPost("login/challenge")]
+    [EnableRateLimiting(RateLimitPolicies.Challenge)]
     public async Task<IActionResult> Challenge([FromBody] OtpChallengeRequest req)
     {
         var username = Norm(req.Username);

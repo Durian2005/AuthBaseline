@@ -3,6 +3,7 @@ using AuthServer.Services;
 using AuthServer.Services.Face;
 using AuthServer.Services.Otp;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using MongoDB.Bson;
 using MongoDB.Driver;
 using System.Text.Json;
@@ -63,6 +64,7 @@ public class AccountController : AuthControllerBase
      *       因此建号前会再查一次重。
      */
     [HttpPost("register")]
+    [EnableRateLimiting(RateLimitPolicies.Register)]
     public async Task<IActionResult> Register([FromBody] RegisterRequest req)
     {
         var sanitizedUsername = Norm(req.Username);
@@ -223,6 +225,7 @@ public class AccountController : AuthControllerBase
      *   - 状态门禁：待审核 / 已禁用 / 锁定中一律拒绝（能走到这一步说明用户名+邮箱已对得上）。
      */
     [HttpPost("send-email-code")]
+    [EnableRateLimiting(RateLimitPolicies.EmailCode)]
     public async Task<IActionResult> SendEmailCode([FromBody] SendEmailCodeRequest req)
     {
         const string action = AuditAction.SendEmailCode;
@@ -412,6 +415,7 @@ public class AccountController : AuthControllerBase
      * 锁定 / 待审核 / 已禁用状态一律拒绝，防止用验证码绕过 3 次锁定策略。
      */
     [HttpPost("reset-password")]
+    [EnableRateLimiting(RateLimitPolicies.ResetPassword)]
     public async Task<IActionResult> ResetPassword([FromBody] ResetPasswordRequest req)
     {
         // 动作名随结果切换：失败改用 RESET_PASSWORD_FAILED。
@@ -559,6 +563,7 @@ public class AccountController : AuthControllerBase
      *   审计员不需要叠加 result 条件就能把安全事件整类拉出来。
      */
     [HttpPost("change-password")]
+    [EnableRateLimiting(RateLimitPolicies.ChangePassword)]
     public async Task<IActionResult> ChangePassword([FromBody] ChangePasswordRequest req)
     {
         const string okAction = AuditAction.ChangePassword;

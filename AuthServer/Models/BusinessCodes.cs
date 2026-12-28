@@ -51,6 +51,9 @@ public static class BusinessCode
 
     // ── 通用校验 ────────────────────────────────────────────────
     public const string EmptyFields = "EMPTY_FIELDS";
+
+    /// <summary>触发匿名端点限流（HTTP 429，响应头带 Retry-After）。</summary>
+    public const string RateLimited = "RATE_LIMITED";
     public const string NotFound = "NOT_FOUND";
     public const string InvalidEmail = "INVALID_EMAIL";
 

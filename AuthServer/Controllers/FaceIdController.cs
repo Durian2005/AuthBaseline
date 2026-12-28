@@ -3,6 +3,7 @@ using AuthServer.Services;
 using AuthServer.Services.FaceId;
 using AuthServer.Services.Otp;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using MongoDB.Driver;
 
 namespace AuthServer.Controllers;
@@ -251,6 +252,7 @@ public class FaceIdController : AuthControllerBase
      *   把光线问题算成失败，等于让"今天灯太暗"逐步把本人锁在门外。
      */
     [HttpPost("login")]
+    [EnableRateLimiting(RateLimitPolicies.FaceIdLogin)]
     public async Task<IActionResult> Login([FromBody] FaceIdLoginRequest req)
     {
         const string action = AuditAction.LoginFailed;

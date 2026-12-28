@@ -1,6 +1,9 @@
 using System.Text.RegularExpressions;
+using System.Threading.RateLimiting;
+using AuthServer.Models;
 using AuthServer.Services;
 using AuthServer.Services.Face;
+using Microsoft.AspNetCore.RateLimiting;
 
 // 本程序集只跑 Windows：它是 Tauri 壳的桌面端 sidecar，发布目标固定为 win-x64，
 // 且用到的系统能力本身就是 Windows 专有的（现在的 DPAPI，以及后续要做的证书存储）。
@@ -288,12 +291,39 @@ public class Program
         builder.Services.AddSingleton<AuthServer.Services.IUserDataPurger>(sp =>
             sp.GetRequiredService<AuthServer.Services.Otp.OtpChainStore>());
 
-        // 允许前端跨域访问
+        // ── CORS：只放行已知前端来源（H2）──
+        // 旧策略 AllowAnyOrigin() 等于对回环 API 全开放：任意网页都能跨源调用本机接口
+        // 并读取响应（匿名端点尤为敏感：触发摄像头采集拿相似度、按任意用户名发邮件、
+        // 刷挑战）。后端只绑 127.0.0.1 不代表安全 —— 恶意页面同样跑在这台机器上。
+        //
+        // 默认来源：
+        //   · 桌面壳（Tauri v2）：Windows 是 http(s)://tauri.localhost，macOS/Linux 是 tauri://localhost；
+        //   · 开发态 Vite（Tauri dev 或浏览器直连后端）：http://localhost:5173 / 127.0.0.1:5173。
+        //   由浏览器直连后端托管页面（同源）时不走 CORS，无需列入。
+        // 需要新增来源时改 Cors:AllowedOrigins（appsettings 数组），不要退回 AllowAnyOrigin。
+        string[] defaultCorsOrigins =
+        {
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "tauri://localhost",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173"
+        };
+        var configuredOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>();
+        var allowedOrigins = (configuredOrigins is { Length: > 0 } ? configuredOrigins : defaultCorsOrigins)
+            .Where(o => !string.IsNullOrWhiteSpace(o))
+            .Select(o => o.Trim().TrimEnd('/'))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        Console.WriteLine($"[Cors] 允许来源（{allowedOrigins.Length}）：{string.Join(", ", allowedOrigins)}");
+
         builder.Services.AddCors(options =>
         {
             options.AddPolicy("AllowFrontend", policy =>
             {
-                policy.AllowAnyOrigin()
+                // SetIsOriginAllowed 而非 WithOrigins：精确比较，且兼容 tauri:// 这类自定义 scheme。
+                policy.SetIsOriginAllowed(origin =>
+                          allowedOrigins.Contains(origin.TrimEnd('/'), StringComparer.OrdinalIgnoreCase))
                       .AllowAnyHeader()
                       .AllowAnyMethod()
                       // 桌面端（tauri://）与后端是**跨源**的，而人脸预览帧的状态
@@ -301,6 +331,26 @@ public class Program
                       // 浏览器会把这两个头挡在 JS 之外，界面上的检测徽记永远是空的。
                       .WithExposedHeaders("X-Face-State", "X-Face-Score");
             });
+        });
+
+        // ── 匿名端点基础限流（H2 第二道防线）──
+        builder.Services.AddRateLimiter(options =>
+        {
+            options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+            options.OnRejected = async (context, token) =>
+            {
+                var http = context.HttpContext;
+                http.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
+                    http.Response.Headers.RetryAfter = Math.Max(1, (int)Math.Ceiling(retryAfter.TotalSeconds)).ToString();
+                await http.Response.WriteAsJsonAsync(new ApiResponse
+                {
+                    Success = false,
+                    Code = BusinessCode.RateLimited,
+                    Message = "请求过于频繁，请稍后再试"
+                }, token);
+            };
+            RateLimitPolicies.AddAll(options);
         });
 
         var app = builder.Build();
@@ -387,6 +437,7 @@ public class Program
         }
 
         app.UseCors("AllowFrontend");
+        app.UseRateLimiter();
 
         app.UseDefaultFiles();
         app.UseStaticFiles();
