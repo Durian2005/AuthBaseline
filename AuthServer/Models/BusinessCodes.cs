@@ -66,6 +66,9 @@ public static class BusinessCode
 
     /// <summary>请求体超过 Kestrel 大小上限（HTTP 413）。</summary>
     public const string PayloadTooLarge = "PAYLOAD_TOO_LARGE";
+
+    /// <summary>审计完整性校验发现链断裂（HTTP 200，详情在 data 的断点信息里）。</summary>
+    public const string ChainBroken = "CHAIN_BROKEN";
     public const string NotFound = "NOT_FOUND";
     public const string InvalidEmail = "INVALID_EMAIL";
 

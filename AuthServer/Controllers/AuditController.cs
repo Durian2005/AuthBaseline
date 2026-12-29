@@ -141,7 +141,7 @@ public class AuditController : ControllerBase
         return Ok(new ApiResponse<ChainVerifyResult>
         {
             Success = true,
-            Code = result.Intact ? "OK" : "CHAIN_BROKEN",
+            Code = result.Intact ? BusinessCode.Ok : BusinessCode.ChainBroken,
             Message = result.Detail,
             Data = result
         });
@@ -176,42 +176,6 @@ public class AuditController : ControllerBase
         await _auditWriter.WriteAsync(auditor.Id, auditor.Username, AuditAction.AuditQuery, "N/A",
             new { shard }, resp, "N/A", shard, AuditResult.Failed, AuditReason.InvalidShard);
         return BadRequest(resp);
-    }
-
-    /** 分页查询审计日志（完整版，支持按分片、关键词、动作、结果筛选）。 */
-    [HttpGet("logs")]
-    public async Task<IActionResult> Logs([FromQuery] string? shard,
-        [FromQuery] string? keyword, [FromQuery] string? action, [FromQuery] string? result,
-        [FromQuery] int page = 1, [FromQuery] int pageSize = 50,
-        [FromQuery] bool includeArchived = true)
-    {
-        var (auditor, deny) = await RequireAuditAsync(AuditAction.AuditAccessDenied, "audit/logs");
-        if (deny != null) return deny;
-
-        var shardDeny = await RejectUnknownShardAsync(shard, includeArchived, auditor!);
-        if (shardDeny != null) return shardDeny;
-
-        var (items, total) = await _audit.QueryAsync(shard, keyword, action, result, page, pageSize, includeArchived);
-
-        await _auditWriter.WriteAsync(new AuditEntry
-        {
-            OperatorId = auditor!.Id,
-            OperatorName = auditor.Username,
-            Action = AuditAction.AuditQuery,
-            StatusBefore = "N/A",
-            Request = new { shard, keyword, action, result, page, pageSize },
-            Response = new { Returned = items.Count, Total = total },
-            StatusAfter = "N/A",
-            Target = shard ?? "all",
-            Result = AuditResult.Success
-        });
-
-        return Ok(new ApiResponse<object>
-        {
-            Success = true,
-            Code = BusinessCode.Ok,
-            Data = new { Items = items, Total = total, Page = page, PageSize = pageSize }
-        });
     }
 
     /** 概览统计：总条数、失败条数、检测到的篡改告警数。 */
@@ -310,29 +274,16 @@ public class AuditController : ControllerBase
         });
     }
 
-    /**
-     * 审计日志查询（兼容旧路径 api/auth/logs）。
-     *
-     * 旧版是 Limit(200) 硬编码 —— 写多少都只看得到最近 200 条，"撑得住"无从谈起。
-     * 现在改为分页 + 跨分片，与 api/audit/logs 走同一套逻辑。
-     * 保留这条路径是为了不让既有调用方失效（回归脚本 audit_e2e_test.py 会直接打它）。
-     *
-     * 路由写在动作上且以 / 开头 ⇒ 是**绝对路径**，不会被控制器的 api/audit 前缀接管，
-     * 这也是"把旧入口收归审计域"这件事能成立的前提。
-     *
-     * 鉴权失败时写入的是 AUDIT_ACCESS_DENIED 而不是 AUDIT_QUERY：
-     * 这里记录的是"有人试图看审计数据但被拒绝"这件事本身。
-     * 若沿用 AuditQuery，拒绝事件就会和正常查询混在同一个动作下，
-     * 只能靠 result=失败 间接区分，验收时无法一条查询列出全部越权尝试
-     * —— 用 curl / PowerShell 直接打这个地址的被拒记录也会因此漏掉。
-     */
-    [HttpGet("/api/auth/logs")]
-    public async Task<IActionResult> LegacyAuthLogs([FromQuery] string? shard,
-        [FromQuery] string? keyword, [FromQuery] string? action, [FromQuery] string? result,
-        [FromQuery] int page = 1, [FromQuery] int pageSize = 50,
-        [FromQuery] bool includeArchived = true)
+    /// <summary>
+    /// 分页查询审计数据的公共实现（<c>/api/audit/logs</c> 与旧入口 <c>/api/auth/logs</c> 共用）：
+    /// 鉴权 → shard 白名单 → 查询 → 留痕 AUDIT_QUERY → 统一响应。
+    /// 两个入口只有"鉴权失败时记录的 target"与"成功后审计的 target"不同。
+    /// </summary>
+    private async Task<IActionResult> QueryLogsAsync(string deniedTarget, string successTarget,
+        string? shard, string? keyword, string? action, string? result,
+        int page, int pageSize, bool includeArchived)
     {
-        var (auditor, deny) = await RequireAuditAsync(AuditAction.AuditAccessDenied, "logs");
+        var (auditor, deny) = await RequireAuditAsync(AuditAction.AuditAccessDenied, deniedTarget);
         if (deny != null) return deny;
 
         var shardDeny = await RejectUnknownShardAsync(shard, includeArchived, auditor!);
@@ -340,10 +291,18 @@ public class AuditController : ControllerBase
 
         var (items, total) = await _audit.QueryAsync(shard, keyword, action, result, page, pageSize, includeArchived);
 
-        await _auditWriter.WriteAsync(auditor!.Id, auditor.Username, AuditAction.AuditQuery, "N/A",
-            new { shard, keyword, action, result, page, pageSize },
-            new { Returned = items.Count, Total = total },
-            "N/A", "logs", AuditResult.Success);
+        await _auditWriter.WriteAsync(new AuditEntry
+        {
+            OperatorId = auditor!.Id,
+            OperatorName = auditor.Username,
+            Action = AuditAction.AuditQuery,
+            StatusBefore = "N/A",
+            Request = new { shard, keyword, action, result, page, pageSize },
+            Response = new { Returned = items.Count, Total = total },
+            StatusAfter = "N/A",
+            Target = successTarget,
+            Result = AuditResult.Success
+        });
 
         return Ok(new ApiResponse<object>
         {
@@ -352,4 +311,36 @@ public class AuditController : ControllerBase
             Data = new { Items = items, Total = total, Page = page, PageSize = pageSize }
         });
     }
+
+    /** 分页查询审计日志（完整版，支持按分片、关键词、动作、结果筛选）。 */
+    [HttpGet("logs")]
+    public Task<IActionResult> Logs([FromQuery] string? shard,
+        [FromQuery] string? keyword, [FromQuery] string? action, [FromQuery] string? result,
+        [FromQuery] int page = 1, [FromQuery] int pageSize = 50,
+        [FromQuery] bool includeArchived = true)
+        => QueryLogsAsync("audit/logs", shard ?? "all", shard, keyword, action, result,
+            page, pageSize, includeArchived);
+
+    /**
+     * 审计日志查询（兼容旧路径 api/auth/logs）。
+     *
+     * 旧版是 Limit(200) 硬编码 —— 写多少都只看得到最近 200 条，"撑得住"无从谈起。
+     * 现在与 api/audit/logs **共用同一实现**（QueryLogsAsync），不再维护两份平行逻辑。
+     * 保留这条路径是为了不让既有调用方失效（回归脚本 audit_e2e_test.py 会直接打它）。
+     *
+     * 路由写在动作上且以 / 开头 ⇒ 是**绝对路径**，不会被控制器的 api/audit 前缀接管，
+     * 这也是"把旧入口收归审计域"这件事能成立的前提。
+     *
+     * 鉴权失败时写入的是 AUDIT_ACCESS_DENIED 而不是 AUDIT_QUERY：
+     * 这里记录的是"有人试图看审计数据但被拒绝"这件事本身。
+     * 若沿用 AuditQuery，拒绝事件就会和正常查询混在同一个动作下，
+     * 只能靠 result=失败 间接区分，验收时无法一条查询列出全部越权尝试。
+     */
+    [HttpGet("/api/auth/logs")]
+    public Task<IActionResult> LegacyAuthLogs([FromQuery] string? shard,
+        [FromQuery] string? keyword, [FromQuery] string? action, [FromQuery] string? result,
+        [FromQuery] int page = 1, [FromQuery] int pageSize = 50,
+        [FromQuery] bool includeArchived = true)
+        => QueryLogsAsync("logs", "logs", shard, keyword, action, result,
+            page, pageSize, includeArchived);
 }

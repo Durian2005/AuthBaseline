@@ -52,6 +52,20 @@ public class UserAdminController : AuthControllerBase
         _chains = chains;
     }
 
+    /// <summary>
+    /// "目标用户不存在"的统一失败出口：构造 404 信封 + 写一条失败审计 + 返回 NotFound。
+    /// 六处入口的形态完全一致（差别只在审计动作、请求袋与状态标签），集中一处避免
+    /// 将来新增入口时漏写审计或漏传 target。
+    /// </summary>
+    private async Task<IActionResult> UserNotFoundAsync(string adminId, string adminName, string action,
+        object request, string target, string message = "用户不存在", string statusLabel = "N/A")
+    {
+        var resp = new ApiResponse { Success = false, Code = BusinessCode.NotFound, Message = message };
+        await _auditWriter.WriteAsync(adminId, adminName, action, statusLabel, request, resp, statusLabel,
+            target, AuditResult.Failed, AuditReason.NotFound);
+        return NotFound(resp);
+    }
+
     /* ==================== 管理员：审核 ==================== */
 
     [HttpPost("approve")]
@@ -67,12 +81,7 @@ public class UserAdminController : AuthControllerBase
         {
             var user = await _db.Users.Find(u => u.Username == Norm(req.Username)).FirstOrDefaultAsync();
             if (user == null)
-            {
-                var missing = new ApiResponse { Success = false, Code = BusinessCode.NotFound, Message = "用户不存在" };
-                await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.Approve, "N/A", requestLog, missing, "N/A",
-                    Norm(req.Username), AuditResult.Failed, AuditReason.NotFound);
-                return NotFound(missing);
-            }
+                return await UserNotFoundAsync(admin!.Id, admin.Username, AuditAction.Approve, requestLog, Norm(req.Username));
 
             var statusBefore = user.Status.ToString();
             if (user.Status != UserStatus.Pending)
@@ -136,12 +145,7 @@ public class UserAdminController : AuthControllerBase
         {
             var user = await _db.Users.Find(u => u.Username == Norm(req.Username)).FirstOrDefaultAsync();
             if (user == null)
-            {
-                var missing = new ApiResponse { Success = false, Code = BusinessCode.NotFound, Message = "用户不存在" };
-                await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.Unlock, "N/A", requestLog, missing, "N/A",
-                    Norm(req.Username), AuditResult.Failed, AuditReason.NotFound);
-                return NotFound(missing);
-            }
+                return await UserNotFoundAsync(admin!.Id, admin.Username, AuditAction.Unlock, requestLog, Norm(req.Username));
 
             var statusBefore = user.Status.ToString();
 
@@ -245,12 +249,7 @@ public class UserAdminController : AuthControllerBase
         {
             var user = await _db.Users.Find(u => u.Username == username).FirstOrDefaultAsync();
             if (user == null)
-            {
-                var missing = new ApiResponse { Success = false, Code = BusinessCode.NotFound, Message = "用户不存在" };
-                await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DormantFreeze, "N/A", requestLog, missing, "N/A",
-                    username, AuditResult.Failed, AuditReason.NotFound);
-                return NotFound(missing);
-            }
+                return await UserNotFoundAsync(admin!.Id, admin.Username, AuditAction.DormantFreeze, requestLog, username);
 
             var statusBefore = user.Status.ToString();
 
@@ -354,12 +353,7 @@ public class UserAdminController : AuthControllerBase
         var username = Norm(req.Username);
         var user = await _db.Users.Find(u => u.Username == username).FirstOrDefaultAsync();
         if (user == null)
-        {
-            var missing = new ApiResponse { Success = false, Code = BusinessCode.NotFound, Message = "用户不存在" };
-            await _auditWriter.WriteAsync(admin!.Id, admin.Username, AuditAction.DeleteUser, "N/A", requestLog, missing, "N/A",
-                username, AuditResult.Failed, AuditReason.NotFound);
-            return NotFound(missing);
-        }
+            return await UserNotFoundAsync(admin!.Id, admin.Username, AuditAction.DeleteUser, requestLog, username);
 
         var statusBefore = user.Status.ToString();
 
@@ -472,12 +466,7 @@ public class UserAdminController : AuthControllerBase
         var username = Norm(req.Username);
         var user = await _db.Users.Find(u => u.Username == username).FirstOrDefaultAsync();
         if (user == null)
-        {
-            var missing = new ApiResponse { Success = false, Code = BusinessCode.NotFound, Message = "用户不存在" };
-            await _auditWriter.WriteAsync(admin!.Id, admin.Username, action, "N/A", requestLog, missing, "N/A",
-                username, AuditResult.Failed, AuditReason.NotFound);
-            return NotFound(missing);
-        }
+            return await UserNotFoundAsync(admin!.Id, admin.Username, action, requestLog, username);
 
         var statusBefore = user.Status.ToString();
 
@@ -825,12 +814,8 @@ public class UserAdminController : AuthControllerBase
         {
             var target = await _db.Users.Find(u => u.Username == targetName).FirstOrDefaultAsync();
             if (target == null)
-            {
-                var resp = new ApiResponse { Success = false, Code = BusinessCode.NotFound, Message = "目标用户不存在" };
-                await _auditWriter.WriteAsync(admin.Id, admin.Username, action, operatorLabel, requestLog, resp, operatorLabel,
-                    targetName, AuditResult.Failed, AuditReason.NotFound);
-                return NotFound(resp);
-            }
+                return await UserNotFoundAsync(admin.Id, admin.Username, action, requestLog, targetName,
+                    message: "目标用户不存在", statusLabel: operatorLabel);
 
             var statusBefore = $"{target.Username}·{UserRoles.Label(target.Role)}";
 
@@ -1085,32 +1070,14 @@ public class UserAdminController : AuthControllerBase
     /// </summary>
     private static (bool Ok, string Code, string Message) ReadApiResult(IActionResult result)
     {
-        if (result is ObjectResult obj && obj.Value != null)
-        {
-            switch (obj.Value)
-            {
-                case ApiResponse plain:
-                    return (plain.Success, plain.Code, plain.Message);
-                case ApiResponse<UserResponse> typed:
-                    return (typed.Success, typed.Code, typed.Message);
-                default:
-                    // 将来若新增别的 ApiResponse<T>，用反射兜底而不是再加一臂 ——
-                    // 漏一个分支的表现是"明明成功却报失败"，比慢一点糟得多。
-                    var t = obj.Value.GetType();
-                    if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(ApiResponse<>))
-                    {
-                        var ok = t.GetProperty(nameof(ApiResponse.Success))?.GetValue(obj.Value) is true;
-                        var code = t.GetProperty(nameof(ApiResponse.Code))?.GetValue(obj.Value) as string ?? string.Empty;
-                        var msg = t.GetProperty(nameof(ApiResponse.Message))?.GetValue(obj.Value) as string ?? string.Empty;
-                        return (ok, code, msg);
-                    }
-                    break;
-            }
-        }
+        // 两种 ApiResponse 都实现 IApiResponse，直接按接口读取；
+        // 不再需要泛型 switch + 反射兜底（新增 ApiResponse<T> 时也不会漏分支）。
+        if (result is ObjectResult { Value: IApiResponse response })
+            return (response.Success, response.Code, response.Message);
 
         // 走到这里说明返回结构变了（不是 ObjectResult 或不是 ApiResponse）。
         // 报失败而不是猜成功：批量里"把没做的事说成做了"是最坏的一种错。
-        return (false, BusinessCode.Ok, "无法识别的返回结构");
+        return (false, BusinessCode.InternalError, "无法识别的返回结构");
     }
 
     /* ==================== 查询 ==================== */

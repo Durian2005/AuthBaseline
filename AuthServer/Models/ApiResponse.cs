@@ -1,6 +1,19 @@
 namespace AuthServer.Models;
 
-public class ApiResponse<T>
+/// <summary>
+/// 两种 ApiResponse 的共同只读视图：让调用方（如批量处置汇总单条结果）
+/// 可以直接按接口取 Success / Code / Message，不必写泛型 switch 或反射 ——
+/// 新增一种 ApiResponse&lt;T&gt; 时也不可能漏分支导致"成功被报成失败"。
+/// 刻意不含 Data：Data 的静态类型正是 ApiResponse&lt;T&gt; 存在的理由。
+/// </summary>
+public interface IApiResponse
+{
+    bool Success { get; }
+    string Code { get; }
+    string Message { get; }
+}
+
+public class ApiResponse<T> : IApiResponse
 {
     public bool Success { get; set; }
     public string Message { get; set; } = string.Empty;
@@ -23,7 +36,7 @@ public class ApiResponse<T>
     };
 }
 
-public class ApiResponse
+public class ApiResponse : IApiResponse
 {
     public bool Success { get; set; }
     public string Message { get; set; } = string.Empty;
