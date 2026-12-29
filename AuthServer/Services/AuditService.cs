@@ -77,6 +77,19 @@ public sealed class AuditService
     /// </summary>
     private static readonly SemaphoreSlim WriteLock = new(1, 1);
 
+    /* ==================== 写入失败可观测（M6） ==================== */
+
+    private long _writeFailureCount;
+    private DateTime? _lastWriteFailureAt;
+    private readonly object _failureGate = new();
+
+    /// <summary>审计写入失败的观测快照（供 <c>GET /api/health</c>）。</summary>
+    public AuditWriteHealth GetWriteHealth()
+    {
+        lock (_failureGate)
+            return new AuditWriteHealth(_writeFailureCount, _lastWriteFailureAt);
+    }
+
     /// <summary>链首的前置哈希：64 个 0，作为"没有前一条"的确定表示。</summary>
     private static readonly string GenesisHash = new('0', 64);
 
@@ -266,7 +279,16 @@ public sealed class AuditService
         }
         catch (Exception ex)
         {
+            // 旁路不阻断主流程，但**绝不静默**：计数（/api/health 可查）+ 落盘
+            // （桌面端 stdout 不落盘，只打控制台等于丢失）+ 控制台各留一份。
+            lock (_failureGate)
+            {
+                _writeFailureCount++;
+                _lastWriteFailureAt = DateTime.UtcNow;
+            }
             Console.WriteLine($"[Audit] 写入失败（不影响主流程）: {ex.Message}");
+            ServerEventLog.Append("audit-failures.log",
+                $"action={entry.Action} result={entry.Result} target={entry.Target} error={ex.GetType().Name}: {ex.Message}");
         }
     }
 
@@ -652,3 +674,6 @@ public sealed class AuditService
         return (total, failed, tampered, denied, latestDeniedSeq);
     }
 }
+
+/// <summary>审计写入健康快照：失败累计次数 + 最近一次失败时刻。</summary>
+public readonly record struct AuditWriteHealth(long FailureCount, DateTime? LastFailureAt);

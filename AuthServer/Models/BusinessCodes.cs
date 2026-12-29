@@ -60,6 +60,12 @@ public static class BusinessCode
 
     /// <summary>请求字段超出长度上限或格式校验失败（模型校验统一响应）。</summary>
     public const string InvalidField = "INVALID_FIELD";
+
+    /// <summary>未处理异常统一兜底（HTTP 500，响应头带 X-Trace-Id，详情落盘不对外透露）。</summary>
+    public const string InternalError = "INTERNAL_ERROR";
+
+    /// <summary>请求体超过 Kestrel 大小上限（HTTP 413）。</summary>
+    public const string PayloadTooLarge = "PAYLOAD_TOO_LARGE";
     public const string NotFound = "NOT_FOUND";
     public const string InvalidEmail = "INVALID_EMAIL";
 

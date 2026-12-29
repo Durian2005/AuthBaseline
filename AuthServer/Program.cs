@@ -449,6 +449,9 @@ public class Program
         var challengeKey = app.Services.GetRequiredService<AuthServer.Services.Otp.OtpChallengeKey>();
         Console.WriteLine($"[Otp] 挑战签名已启用 · 指纹 {challengeKey.Fingerprint} · {AuthServer.Services.Otp.OtpChallengeKey.KeyPath}");
 
+        // 观测兜底目录：审计写入失败 / 未处理异常都会落盘到这里（stdout 在桌面端不可靠）
+        Console.WriteLine($"[Logs] 本地事件日志目录：{ServerEventLog.Directory}");
+
         // Configure the HTTP request pipeline.
         if (app.Environment.IsDevelopment())
         {
@@ -458,6 +461,8 @@ public class Program
 
         app.UseCors("AllowFrontend");
         app.UseRateLimiter();
+        // 全局异常兜底：必须在 UseCors 之后，保留 CORS 头供跨源前端读到 500 信封。
+        app.UseMiddleware<GlobalExceptionMiddleware>();
 
         app.UseDefaultFiles();
         app.UseStaticFiles();

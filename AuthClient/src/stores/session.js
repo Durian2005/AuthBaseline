@@ -472,11 +472,15 @@ export const useSessionStore = defineStore('session', () => {
     audit.startAuditPolling()
     audit.startIntegrityPolling()
     audit.startIntrusionPolling()
-    audit.refreshAuditData()
+    audit.refreshAuditData().catch(() => {
+      /* 与 establishSession 一致：首次预热失败由轮询兜底，不产生未处理拒绝 */
+    })
     audit.verifyIntegrity({ auto: true }).catch(() => {})
   } else if (isAdmin.value) {
     admin.startAdminPolling()
-    admin.refreshAdminData()
+    admin.refreshAdminData().catch(() => {
+      /* 同上 */
+    })
   }
 
   return {
