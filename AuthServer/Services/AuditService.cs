@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -77,6 +78,45 @@ public sealed class AuditService
     /// </summary>
     private static readonly SemaphoreSlim WriteLock = new(1, 1);
 
+    /// <summary>已确保建立过查询索引的分片（只建一次，失败不阻断主流程）。</summary>
+    private readonly ConcurrentDictionary<string, byte> _indexedShards = new();
+
+    /// <summary>
+    /// 按需为审计分片建立查询索引：seq（校验 / 定位）、时间倒序分页、
+    /// action/result 筛选后按时间排序。分片按月新建，每个分片第一次被访问时建一次。
+    /// 建索引失败只打日志、不阻断业务（Mongo 侧仍可全表扫描，只是慢）。
+    /// </summary>
+    private void EnsureShardIndexes(string shard)
+    {
+        if (!_indexedShards.TryAdd(shard, 0)) return;
+        try
+        {
+            var col = ShardCollection(shard);
+            col.Indexes.CreateMany(new[]
+            {
+                new CreateIndexModel<AuditLog>(
+                    Builders<AuditLog>.IndexKeys.Ascending(x => x.Seq),
+                    new CreateIndexOptions { Name = "idx_seq" }),
+                new CreateIndexModel<AuditLog>(
+                    Builders<AuditLog>.IndexKeys.Descending(x => x.Timestamp).Descending(x => x.Seq),
+                    new CreateIndexOptions { Name = "idx_ts_seq" }),
+                new CreateIndexModel<AuditLog>(
+                    Builders<AuditLog>.IndexKeys.Ascending(x => x.Action).Descending(x => x.Timestamp),
+                    new CreateIndexOptions { Name = "idx_action_ts" }),
+                new CreateIndexModel<AuditLog>(
+                    Builders<AuditLog>.IndexKeys.Ascending(x => x.Result).Descending(x => x.Timestamp),
+                    new CreateIndexOptions { Name = "idx_result_ts" }),
+            });
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[Audit] 分片 {shard} 索引创建失败（不影响主流程）: {ex.Message}");
+        }
+    }
+
+    /// <summary>链首的前置哈希：64 个 0，作为"没有前一条"的确定表示。</summary>
+    private static readonly string GenesisHash = new('0', 64);
+
     /* ==================== 写入失败可观测（M6） ==================== */
 
     private long _writeFailureCount;
@@ -89,9 +129,6 @@ public sealed class AuditService
         lock (_failureGate)
             return new AuditWriteHealth(_writeFailureCount, _lastWriteFailureAt);
     }
-
-    /// <summary>链首的前置哈希：64 个 0，作为"没有前一条"的确定表示。</summary>
-    private static readonly string GenesisHash = new('0', 64);
 
     /// <summary>
     /// 合法审计分片名的形状：AuditLogs（旧主集合）/ AuditLogs_yyyyMM / AuditLogs_count / AuditLogs_count_NNNNNN。
@@ -232,6 +269,7 @@ public sealed class AuditService
                 // 因此即便多进程并发也不会出现两条记录拿到同一序号。
                 var (seq, prevHash) = await ReserveNextSeqAsync();
                 var shard = ShardForSeq(seq);
+                EnsureShardIndexes(shard);
 
                 var log = new AuditLog
                 {
@@ -395,103 +433,117 @@ public sealed class AuditService
             return result;
         }
 
-        // 跨分片按 seq 升序拉取全部记录（分片边界不影响链的连续性）
-        var all = new List<AuditLog>();
-        foreach (var s in shards)
-        {
-            var docs = await ShardCollection(s.Shard)
-                .Find(x => x.SelfHash != null && x.SelfHash != "")
-                .ToListAsync();
-            all.AddRange(docs);
-        }
-        all.Sort((a, b) => a.Seq.CompareTo(b.Seq));
+        // 按片内最小 seq 升序逐片流式扫描：分片按 seq 连续切分，片内按 seq 排序后
+        // 跨片拼起来就是全局 seq 顺序。不再把所有记录一次性装入 List 再 Sort ——
+        // 内存从 O(全链) 降到游标的一批缓冲，数据量上量后校验不再先吃掉一大块内存。
+        var ordered = shards.OrderBy(s => s.FirstSeq).ThenBy(s => s.Shard, StringComparer.Ordinal).ToList();
+        var hashedFilter = Builders<AuditLog>.Filter.And(
+            Builders<AuditLog>.Filter.Ne(x => x.SelfHash, null),
+            Builders<AuditLog>.Filter.Ne(x => x.SelfHash, string.Empty));
 
-        if (all.Count == 0)
+        string expectedPrev = GenesisHash;
+        long? lastSeq = null;
+        var first = true;
+
+        foreach (var s in ordered)
+        {
+            EnsureShardIndexes(s.Shard);
+            using var cursor = await ShardCollection(s.Shard)
+                .Find(hashedFilter)
+                .SortBy(x => x.Seq)
+                .ToCursorAsync();
+
+            while (await cursor.MoveNextAsync())
+            {
+                foreach (var log in cursor.Current)
+                {
+                    if (first)
+                    {
+                        first = false;
+                        // 链首必须从 1 开始：若最小序号不是 1，说明开头的记录被整段删除，
+                        // 而这种情况 prevHash 检查发现不了（第一条的 prevHash 本就是创世值）。
+                        if (log.Seq != 1)
+                        {
+                            result.Intact = false;
+                            result.FirstBrokenSeq = 1;
+                            result.BrokenShard = log.Shard;
+                            result.BrokenAt = log.Timestamp;
+                            result.BrokenReason = $"链首缺失：链应从序号 1 开始，但实际最小序号为 {log.Seq}，"
+                                                + $"说明开头有 {log.Seq - 1} 条记录被删除";
+                            result.Expected = "1";
+                            result.Actual = log.Seq.ToString();
+                            result.Detail = $"链首缺少 {log.Seq - 1} 条记录";
+                            return result;
+                        }
+                    }
+
+                    result.Checked++;
+
+                    // 检测二：链接断裂（被删 / 被换序 / prevHash 被改）
+                    if (!string.Equals(log.PrevHash, expectedPrev, StringComparison.Ordinal))
+                    {
+                        result.Intact = false;
+                        result.FirstBrokenSeq = log.Seq;
+                        result.BrokenShard = log.Shard;
+                        result.BrokenAt = log.Timestamp;
+                        result.BrokenReason = "前序哈希不匹配：本条记录的 prevHash 与上一条的 selfHash 不一致，"
+                                            + "说明中间有记录被删除、被调换顺序，或 prevHash 被篡改";
+                        result.Expected = expectedPrev;
+                        result.Actual = log.PrevHash;
+                        result.Detail = $"链条序号 {log.Seq} 处断裂";
+                        return result;
+                    }
+
+                    // 检测一：内容被改（重算本条哈希）
+                    var recomputed = ComputeHash(log);
+                    if (!string.Equals(recomputed, log.SelfHash, StringComparison.Ordinal))
+                    {
+                        result.Intact = false;
+                        result.FirstBrokenSeq = log.Seq;
+                        result.BrokenShard = log.Shard;
+                        result.BrokenAt = log.Timestamp;
+                        result.BrokenReason = "记录内容与签名不符：按当前字段重算的哈希与存储的 selfHash 不一致，"
+                                            + "说明该条记录被直接修改过";
+                        result.Expected = recomputed;
+                        result.Actual = log.SelfHash;
+                        result.Detail = $"链条序号 {log.Seq} 的内容已被篡改";
+                        return result;
+                    }
+
+                    // 检测序列连续性（同一分片内允许跨片，但 seq 必须严格递增且不跳号）
+                    if (lastSeq.HasValue && log.Seq != lastSeq.Value + 1)
+                    {
+                        // 序号重复意味着链在此分叉（两条记录争夺同一个位置），
+                        // 与"被删导致跳号"是两种不同性质的问题，分开报让排查方向更明确。
+                        var duplicated = log.Seq <= lastSeq.Value;
+                        result.Intact = false;
+                        result.FirstBrokenSeq = lastSeq.Value + 1;
+                        result.BrokenShard = log.Shard;
+                        result.BrokenAt = log.Timestamp;
+                        result.BrokenReason = duplicated
+                            ? $"链已分叉：出现重复序号 {log.Seq}（前一条已是 {lastSeq.Value}），"
+                              + "说明有两条记录写入了同一个链位置"
+                            : $"链上序号不连续：{lastSeq.Value} 之后直接出现 {log.Seq}，"
+                              + $"缺少 {log.Seq - lastSeq.Value - 1} 条记录";
+                        result.Expected = (lastSeq.Value + 1).ToString();
+                        result.Actual = log.Seq.ToString();
+                        result.Detail = duplicated
+                            ? $"链条序号 {log.Seq} 处出现重复"
+                            : $"链条序号 {lastSeq.Value + 1} 处存在缺口";
+                        return result;
+                    }
+
+                    expectedPrev = log.SelfHash;
+                    lastSeq = log.Seq;
+                }
+            }
+        }
+
+        if (first)
         {
             result.Detail = "所有分片均无带哈希的记录（可能全部是改造前的老数据）";
             result.LegacySkipped = shards.Sum(s => (int)Math.Min(s.Count, int.MaxValue));
             return result;
-        }
-
-        string expectedPrev = GenesisHash;
-        long? lastSeq = null;
-
-        // 链首必须从 1 开始：若最小序号不是 1，说明开头的记录被整段删除，
-        // 而这种情况 prevHash 检查发现不了（第一条的 prevHash 本就是创世值）。
-        if (all[0].Seq != 1)
-        {
-            result.Intact = false;
-            result.FirstBrokenSeq = 1;
-            result.BrokenShard = all[0].Shard;
-            result.BrokenAt = all[0].Timestamp;
-            result.BrokenReason = $"链首缺失：链应从序号 1 开始，但实际最小序号为 {all[0].Seq}，"
-                                + $"说明开头有 {all[0].Seq - 1} 条记录被删除";
-            result.Expected = "1";
-            result.Actual = all[0].Seq.ToString();
-            result.Detail = $"链首缺少 {all[0].Seq - 1} 条记录";
-            return result;
-        }
-
-        foreach (var log in all)
-        {
-            result.Checked++;
-
-            // 检测二：链接断裂（被删 / 被换序 / prevHash 被改）
-            if (!string.Equals(log.PrevHash, expectedPrev, StringComparison.Ordinal))
-            {
-                result.Intact = false;
-                result.FirstBrokenSeq = log.Seq;
-                result.BrokenShard = log.Shard;
-                result.BrokenAt = log.Timestamp;
-                result.BrokenReason = "前序哈希不匹配：本条记录的 prevHash 与上一条的 selfHash 不一致，"
-                                    + "说明中间有记录被删除、被调换顺序，或 prevHash 被篡改";
-                result.Expected = expectedPrev;
-                result.Actual = log.PrevHash;
-                result.Detail = $"链条序号 {log.Seq} 处断裂";
-                return result;
-            }
-
-            // 检测一：内容被改（重算本条哈希）
-            var recomputed = ComputeHash(log);
-            if (!string.Equals(recomputed, log.SelfHash, StringComparison.Ordinal))
-            {
-                result.Intact = false;
-                result.FirstBrokenSeq = log.Seq;
-                result.BrokenShard = log.Shard;
-                result.BrokenAt = log.Timestamp;
-                result.BrokenReason = "记录内容与签名不符：按当前字段重算的哈希与存储的 selfHash 不一致，"
-                                    + "说明该条记录被直接修改过";
-                result.Expected = recomputed;
-                result.Actual = log.SelfHash;
-                result.Detail = $"链条序号 {log.Seq} 的内容已被篡改";
-                return result;
-            }
-
-            // 检测序列连续性（同一分片内允许跨片，但 seq 必须严格递增且不跳号）
-            if (lastSeq.HasValue && log.Seq != lastSeq.Value + 1)
-            {
-                // 序号重复意味着链在此分叉（两条记录争夺同一个位置），
-                // 与"被删导致跳号"是两种不同性质的问题，分开报让排查方向更明确。
-                var duplicated = log.Seq <= lastSeq.Value;
-                result.Intact = false;
-                result.FirstBrokenSeq = lastSeq.Value + 1;
-                result.BrokenShard = log.Shard;
-                result.BrokenAt = log.Timestamp;
-                result.BrokenReason = duplicated
-                    ? $"链已分叉：出现重复序号 {log.Seq}（前一条已是 {lastSeq.Value}），"
-                      + "说明有两条记录写入了同一个链位置"
-                    : $"链上序号不连续：{lastSeq.Value} 之后直接出现 {log.Seq}，"
-                      + $"缺少 {log.Seq - lastSeq.Value - 1} 条记录";
-                result.Expected = (lastSeq.Value + 1).ToString();
-                result.Actual = log.Seq.ToString();
-                result.Detail = duplicated
-                    ? $"链条序号 {log.Seq} 处出现重复"
-                    : $"链条序号 {lastSeq.Value + 1} 处存在缺口";
-                return result;
-            }
-
-            expectedPrev = log.SelfHash;
-            lastSeq = log.Seq;
         }
 
         // 检测三：尾部整段被删 —— 锚点声称写过更多条，但实际链上没到那个序号。
@@ -533,6 +585,7 @@ public sealed class AuditService
         var list = new List<ShardInfo>();
         foreach (var name in names)
         {
+            EnsureShardIndexes(name);
             var col = ShardCollection(name);
             var count = await col.CountDocumentsAsync(FilterDefinition<AuditLog>.Empty);
             if (count == 0) continue;
@@ -588,34 +641,70 @@ public sealed class AuditService
         }
         if (targets.Count == 0) return (new List<AuditLog>(), 0);
 
-        var all = new List<AuditLog>();
+        // 筛选全部下推到 Mongo：action / result 是等值条件，keyword 是不区分大小写的
+        // 字面量正则（Regex.Escape，避免用户输入被当作正则元字符解释）。
+        // 旧实现把整片文档 ToListAsync 到内存后 WHERE + Sort + Skip，且每个轮询周期
+        // （20 秒）都要全量搬运一次 —— 数据量增长后延迟和内存都线性恶化。
+        var filters = new List<FilterDefinition<AuditLog>>();
+        if (!string.IsNullOrWhiteSpace(action) && action != "all")
+            filters.Add(Builders<AuditLog>.Filter.Eq(x => x.Action, action));
+        if (!string.IsNullOrWhiteSpace(result) && result != "all")
+            filters.Add(Builders<AuditLog>.Filter.Eq(x => x.Result, result));
+        if (!string.IsNullOrWhiteSpace(keyword))
+        {
+            var escaped = Regex.Escape(keyword.Trim());
+            // 用 BSON 字段名（camelCase，与 AuditLog 的 [BsonElement] 一致）做无类型字段匹配
+            FilterDefinition<AuditLog> Rx(string field)
+                => Builders<AuditLog>.Filter.Regex(
+                    new StringFieldDefinition<AuditLog>(field),
+                    new BsonRegularExpression(escaped, "i"));
+            filters.Add(Builders<AuditLog>.Filter.Or(
+                Rx("operatorName"), Rx("target"), Rx("action"),
+                Rx("request"), Rx("response"), Rx("reasonCode")));
+        }
+        var filter = filters.Count == 0
+            ? FilterDefinition<AuditLog>.Empty
+            : Builders<AuditLog>.Filter.And(filters);
+
+        // 第一步只数总数（CountDocuments 走条件索引或计数扫描），不再读全量文档。
+        long total = 0;
+        var counts = new List<(string Shard, long Count)>();
         foreach (var t in targets)
         {
-            var filters = new List<FilterDefinition<AuditLog>>();
-            if (!string.IsNullOrWhiteSpace(action) && action != "all")
-                filters.Add(Builders<AuditLog>.Filter.Eq(x => x.Action, action));
-            if (!string.IsNullOrWhiteSpace(result) && result != "all")
-                filters.Add(Builders<AuditLog>.Filter.Eq(x => x.Result, result));
+            EnsureShardIndexes(t);
+            var count = await ShardCollection(t).CountDocumentsAsync(filter);
+            counts.Add((t, count));
+            total += count;
+        }
+        if (total == 0)
+            return (new List<AuditLog>(), 0);
 
-            var filter = filters.Count == 0
-                ? FilterDefinition<AuditLog>.Empty
-                : Builders<AuditLog>.Filter.And(filters);
+        var skipLong = (long)(page - 1) * pageSize;
+        if (skipLong >= total || skipLong > int.MaxValue)
+            return (new List<AuditLog>(), total);
 
-            var docs = await ShardCollection(t).Find(filter).ToListAsync();
-            if (!string.IsNullOrWhiteSpace(keyword))
-            {
-                var kw = keyword.Trim();
-                docs = docs.Where(l =>
-                    Contains(l.OperatorName, kw) || Contains(l.Target, kw) ||
-                    Contains(l.Action, kw) || Contains(l.Request, kw) ||
-                    Contains(l.Response, kw) || Contains(l.ReasonCode, kw)).ToList();
-            }
-            all.AddRange(docs);
+        // 跨分片全局分页：每片只需要取「前 (skip + pageSize) 条」参与归并，
+        // 更靠后的条目不可能进入当前页。单分片按 (timestamp desc, seq desc) 走
+        // idx_ts_seq 索引取前 N 条，再在内存里归并（只有 N = 页大小 × 页号 条）。
+        var takePerShard = (int)Math.Min(skipLong + pageSize, int.MaxValue);
+        var merged = new List<AuditLog>();
+        foreach (var (t, count) in counts)
+        {
+            if (count == 0) continue;
+            var limit = (int)Math.Min(takePerShard, count);
+            var docs = await ShardCollection(t).Find(filter)
+                .Sort(Builders<AuditLog>.Sort.Descending(x => x.Timestamp).Descending(x => x.Seq))
+                .Limit(limit)
+                .ToListAsync();
+            merged.AddRange(docs);
         }
 
-        all.Sort((a, b) => b.Timestamp.CompareTo(a.Timestamp));
-        var total = all.Count;
-        var items = all.Skip((page - 1) * pageSize).Take(pageSize).ToList();
+        merged.Sort((a, b) =>
+        {
+            var byTime = b.Timestamp.CompareTo(a.Timestamp);
+            return byTime != 0 ? byTime : b.Seq.CompareTo(a.Seq);
+        });
+        var items = merged.Skip((int)skipLong).Take(pageSize).ToList();
         return (items, total);
     }
 
@@ -636,6 +725,7 @@ public sealed class AuditService
         var all = new List<AuditLog>();
         foreach (var s in await ListShardsAsync())
         {
+            EnsureShardIndexes(s.Shard);
             all.AddRange(await ShardCollection(s.Shard)
                 .Find(FilterDefinition<AuditLog>.Empty)
                 .ToListAsync());
@@ -648,28 +738,42 @@ public sealed class AuditService
     private static bool Contains(string? hay, string needle) =>
         !string.IsNullOrEmpty(hay) && hay.Contains(needle, StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>统计各结果数量，供仪表盘展示（覆盖全部分片）。</summary>
+    /// <summary>统计各结果数量，供仪表盘展示（覆盖全部分片，单片一次聚合）。</summary>
     public async Task<(long Total, long Failed, long Tampered, long Denied, long LatestDeniedSeq)> StatsAsync()
     {
         long total = 0, failed = 0, tampered = 0, denied = 0, latestDeniedSeq = 0;
+
+        // 旧实现每片 4 次 CountDocuments + 1 次 Find（4 次才拿到最新越权序号）
+        // ⇒ 每 10 秒一次的越权巡检要打 N×5 次 Mongo；改成单片一次 $group 聚合。
+        BsonDocument Cond(string field, string expected, BsonValue then, BsonValue otherwise)
+            => new("$cond", new BsonArray
+            {
+                new BsonDocument("$eq", new BsonArray { "$" + field, expected }),
+                then,
+                otherwise
+            });
+        var group = new BsonDocument("$group", new BsonDocument
+        {
+            { "_id", BsonNull.Value },
+            { "failed", new BsonDocument("$sum", Cond("result", AuditResult.Failed, 1, 0)) },
+            { "tampered", new BsonDocument("$sum", Cond("action", AuditAction.AuditTampered, 1, 0)) },
+            { "denied", new BsonDocument("$sum", Cond("action", AuditAction.AuditAccessDenied, 1, 0)) },
+            { "latestDeniedSeq", new BsonDocument("$max",
+                Cond("action", AuditAction.AuditAccessDenied, "$seq", 0)) },
+        });
+        var pipeline = PipelineDefinition<AuditLog, BsonDocument>.Create(new[] { group });
+
         foreach (var s in await ListShardsAsync())
         {
-            var col = ShardCollection(s.Shard);
             total += s.Count;
-            failed += await col.CountDocumentsAsync(Builders<AuditLog>.Filter.Eq(x => x.Result, AuditResult.Failed));
-            tampered += await col.CountDocumentsAsync(Builders<AuditLog>.Filter.Eq(x => x.Action, AuditAction.AuditTampered));
-
-            // 越权访问被拒：既要总数，也要"最新一条的序号"。
-            // 序号供前端判断"本次会话期间有没有新发生的越权尝试" ——
-            // 这个判断刻意不走日志查询接口：查询本身会留下 AUDIT_QUERY 记录，
-            // 若靠轮询查询来实现巡检，巡检自己就会把审计日志灌爆。
-            var deniedFilter = Builders<AuditLog>.Filter.Eq(x => x.Action, AuditAction.AuditAccessDenied);
-            denied += await col.CountDocumentsAsync(deniedFilter);
-            var newest = await col.Find(deniedFilter)
-                .Sort(Builders<AuditLog>.Sort.Descending(x => x.Seq))
-                .Limit(1)
-                .FirstOrDefaultAsync();
-            if (newest != null && newest.Seq > latestDeniedSeq) latestDeniedSeq = newest.Seq;
+            EnsureShardIndexes(s.Shard);
+            var agg = await ShardCollection(s.Shard).Aggregate(pipeline).FirstOrDefaultAsync();
+            if (agg is null) continue;
+            failed += agg.GetValue("failed", 0).ToInt64();
+            tampered += agg.GetValue("tampered", 0).ToInt64();
+            denied += agg.GetValue("denied", 0).ToInt64();
+            var seq = agg.GetValue("latestDeniedSeq", 0).ToInt64();
+            if (seq > latestDeniedSeq) latestDeniedSeq = seq;
         }
         return (total, failed, tampered, denied, latestDeniedSeq);
     }
