@@ -48,6 +48,9 @@ public sealed class OtpReconfirmThrottle
         public long BlockedUntilMs;
     }
 
+    /// <summary>触发一次过期扫描的表规模阈值：低频失败场景零扫描开销，高 churn 场景不会无限攒垃圾。</summary>
+    private const int PruneThreshold = 128;
+
     private readonly Dictionary<string, State> _states = new(StringComparer.Ordinal);
     private readonly Func<long> _uptimeMs;
     private readonly object _gate = new();
@@ -102,7 +105,26 @@ public sealed class OtpReconfirmThrottle
                 st.Failures = 0;
                 st.WindowStartMs = now;
             }
+
+            // 回收「既不在封禁期、计数窗口也已过期」的旧条目：它们对后续判定已无任何影响，
+            // 留着只会随试错账号/已注销账号数量缓慢涨内存（调用方须在 _gate 锁内）。
+            if (_states.Count >= PruneThreshold)
+                PruneExpiredLocked(now);
         }
+    }
+
+    /// <summary>清理已无判定意义的过期条目（调用方须已持有 _gate 锁）。</summary>
+    private void PruneExpiredLocked(long now)
+    {
+        var windowMs = (long)Window.TotalMilliseconds;
+        var stale = new List<string>();
+        foreach (var (uid, st) in _states)
+        {
+            if (now >= st.BlockedUntilMs && now - st.WindowStartMs > windowMs)
+                stale.Add(uid);
+        }
+        foreach (var uid in stale)
+            _states.Remove(uid);
     }
 
     /// <summary>
@@ -120,9 +142,9 @@ public sealed class OtpReconfirmThrottle
         }
     }
 
-    /// <summary>当前被记录状态的账号数。仅用于单测与诊断。</summary>
+    /// <summary>当前仍有效（窗口内或封禁中）的被记录账号数；读取前先清理过期条目。仅用于单测与诊断。</summary>
     public int TrackedUsers
     {
-        get { lock (_gate) { return _states.Count; } }
+        get { lock (_gate) { PruneExpiredLocked(_uptimeMs()); return _states.Count; } }
     }
 }

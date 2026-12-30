@@ -116,6 +116,47 @@ public class OtpReconfirmThrottleTests
         Assert.Equal(0, t.TrackedUsers);
     }
 
+    /// <summary>过期条目回收：窗口已过且不在封禁期的记录会被清理，不无限驻留内存。</summary>
+    [Fact(DisplayName = "过期清理：窗口与封禁都过期的零散记录被回收")]
+    public void ExpiredEntries_ArePruned()
+    {
+        long now = 0;
+        var t = new OtpReconfirmThrottle(() => now);
+
+        for (var i = 0; i < 50; i++) t.OnFailure($"u{i}");
+        Assert.Equal(50, t.TrackedUsers);
+
+        now += (long)OtpReconfirmThrottle.Window.TotalMilliseconds + 1;
+        Assert.Equal(0, t.TrackedUsers);
+
+        // 回收后重新失败应从 1 重新计数，不能背着旧账
+        for (var i = 0; i < OtpReconfirmThrottle.MaxFailures - 1; i++) t.OnFailure("u0");
+        Assert.False(t.Check("u0").Blocked);
+    }
+
+    /// <summary>清理不误伤：仍在封禁期或窗口内的记录即使触发清理也必须保留。</summary>
+    [Fact(DisplayName = "清理不误伤：封禁中与窗口内的账号不会被回收")]
+    public void ActiveAndBlockedEntries_SurvivePrune()
+    {
+        long now = 0;
+        var t = new OtpReconfirmThrottle(() => now);
+
+        // u0 只失败 2 次（窗口内）；u1 被封禁（窗口起点较新，且封禁 5 分钟）
+        t.OnFailure("u0");
+        t.OnFailure("u0");
+        for (var i = 0; i < OtpReconfirmThrottle.MaxFailures; i++) t.OnFailure("u1");
+
+        // 前进 4 分钟：两者都还在窗口内 / 封禁中
+        now += 4 * 60_000L;
+        Assert.Equal(2, t.TrackedUsers);
+        Assert.True(t.Check("u1").Blocked);
+
+        // 再前进 1 分 1 秒（共 5 分 1 秒）：u0 窗口过期被回收；u1 封禁恰刚过期且窗口也过期，同样被回收
+        now += 61_000L;
+        Assert.False(t.Check("u1").Blocked);
+        Assert.Equal(0, t.TrackedUsers);
+    }
+
     /// <summary>参数自检：窗口与封禁时长都必须为正，否则节流形同虚设。</summary>
     [Fact(DisplayName = "参数：窗口与封禁时长为正")]
     public void Constants_AreSane()

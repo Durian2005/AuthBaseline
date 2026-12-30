@@ -314,12 +314,13 @@ public class MongoDbService
                     CreatedAt = DateTime.UtcNow
                 });
 
-                Console.WriteLine("[Mongo] 已播种种子管理员 admin（口令 Admin123）并建好一次性口令链");
+                Console.WriteLine("[Mongo] 已播种种子管理员 admin 并建好一次性口令链（空库初始口令见部署文档，首次登录后请立即修改）");
             }
             catch (Exception ex)
             {
+                // --rechain 只认环境变量 AUTHBASELINE_RECHAIN_PASSWORD（不认 --password 参数）。
                 Console.WriteLine($"[Mongo] ⚠️ 种子管理员已插入，但建链失败：{ex.Message}。" +
-                                  "该账号当前无法登录，请在服务起来后用 `authserver.exe --rechain --username admin --password Admin123` 修复");
+                                  "该账号当前无法登录，请设置环境变量 AUTHBASELINE_RECHAIN_PASSWORD 后执行 `authserver.exe --rechain --username admin --force` 修复");
             }
         }
 
