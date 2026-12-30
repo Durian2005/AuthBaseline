@@ -92,7 +92,7 @@
 | 角色 92 / 锁定 40 / 人脸 2FA 93 / SoD 50 / poller 15 / FaceId 98 / 批量 58 | 全部通过 |
 | OTP 探针 P2–P8 | 26 / 22（桩，见 §E）/ 25 / 54 / 47 / 25 / 25，全部通过 |
 | 挑战签名 `otp_challenge_proof_probe` | 10 项全部通过 |
-| xUnit | 全部通过（全项目当前 **328**；`OtpVerifierTests` 41 + `OtpOptionsTests` 17 + `OtpChallengeStoreTests` 11 + `OtpChallengeKeyTests` 8 + `OtpConfirmStoreTests` 16 + `OtpReconfirmThrottleTests` 8，覆盖 OTP-08/09/10 的离线语义、配置自检、挑战与确认凭据的一次性、节流窗口与封禁到期、挑战签名的跨实现向量） |
+| xUnit | 全部通过（全项目当前 **330**；`OtpVerifierTests` 41 + `OtpOptionsTests` 17 + `OtpChallengeStoreTests` 11 + `OtpChallengeKeyTests` 8 + `OtpConfirmStoreTests` 16 + `OtpReconfirmThrottleTests` 10，覆盖 OTP-08/09/10 的离线语义、配置自检、挑战与确认凭据的一次性、节流窗口与封禁到期、挑战签名的跨实现向量） |
 | 前端 | `npm run lint` 0/0，build 通过；`dist` 与 `wwwroot` 逐字节一致 |
 | 桌面壳 | Rust 单测 **10** 项（含跨实现固定向量与 3 条签名用例）；界面级 E2E 12 项（真实 WebView2 + 真实 IPC） |
 | 人脸 2FA 与纯人脸登录 | 行为与改造前一致 |

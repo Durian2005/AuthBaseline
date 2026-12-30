@@ -211,6 +211,10 @@ public sealed class AuditService
     /// 校验时就会把"正常记录"误报成"被篡改"。
     ///
     /// 纳入哈希的字段即"受保护字段"：任何一项被改动，selfHash 都会对不上。
+    ///
+    /// ⚠️ 本字段集合**刻意锁死、永不增删**：往输入里加/减一个字段（例如把 SourceUserAgent
+    /// 也拼进来）会让全部历史分片的 selfHash 重算后全部对不上，整条链当场判为断链。
+    /// SourceIp 在集合内；SourceUserAgent 仅作辅助排查的展示字段，不入链哈希。
     /// </summary>
     private static string ComputeHash(AuditLog log)
     {

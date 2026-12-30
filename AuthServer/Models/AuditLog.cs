@@ -72,6 +72,7 @@ public class AuditLog
     [BsonElement("sourceIp")]
     public string SourceIp { get; set; } = string.Empty;
 
+    /// <summary>User-Agent，仅辅助排查展示，<b>不纳入</b>链哈希输入（哈希输入字段集合锁死）。</summary>
     [BsonElement("sourceUserAgent")]
     public string SourceUserAgent { get; set; } = string.Empty;
 
