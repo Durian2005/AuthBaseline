@@ -352,6 +352,150 @@ def run(probe_db):
           st == 401 and b.get("code") == "OTP_CHALLENGE_INVALID",
           "HTTP %s / %s" % (st, b.get("code")))
 
+    # ── B8. 验收矩阵补充（OTP-04 / 06 / 09 / 11）────────────────────
+    # 放在末尾独立小节：前面 B10/B11 等断言依赖精确的 OTP_CONSUME 条数与剩余次数，
+    # 这里每项开始前都把 Users 计数与链游标复位到已知状态，互不污染。
+    print("\n[B8] 验收矩阵补充：假参数登录 / 链字段不变 / 双方向相邻格 / 并发同交一格")
+
+    def reset_state(k_val=5):
+        probe_db["Users"].update_one({"username": USERNAME}, {"$set": {
+            "status": "Enabled", "lockoutEnd": None, "lockoutWallAt": None, "lockoutUptimeAt": None,
+            "lockoutDriftLogged": False, "failedLoginAttempts": 0,
+            "failedWindowWallAt": None, "failedWindowUptimeAt": None,
+        }})
+        # 恒等式 v = x_(k+1)：提交 x_k 后推进到 v = x_k、k' = k-1。
+        probe_db["OtpChains"].update_one({"userId": user_id}, {"$set": {
+            "k": k_val, "v": b64(cell(k_val + 1)),
+        }})
+
+    def fresh_token():
+        _, ch = http_call(BASE, "POST", "/api/auth/login/challenge", {"username": USERNAME})
+        return (ch.get("data") or {}).get("challengeToken")
+
+    def attempts_now():
+        return probe_db["Users"].find_one({"username": USERNAME}).get("failedLoginAttempts") or 0
+
+    # OTP-06：v 变为被消费的格子、k 减 1，其余字段（含 r / generation / length 等 10 个）全不变
+    reset_state(5)
+    before_doc = probe_db["OtpChains"].find_one({"userId": user_id})
+    st, b = http_call(BASE, "POST", "/api/auth/login",
+                      {"username": USERNAME, "otpCode": b64(cell(5)),
+                       "challengeToken": fresh_token()})
+    after_doc = probe_db["OtpChains"].find_one({"userId": user_id})
+    strip_kv = lambda d: {kk: vv for kk, vv in d.items() if kk not in ("k", "v")}
+    check("B21 OTP-06 登录后 v 变成提交的格子、k 减 1，其余 10 个链字段逐字段不变",
+          st == 200 and after_doc["k"] == 4 and after_doc["v"] == b64(cell(5))
+          and strip_kv(before_doc) == strip_kv(after_doc)
+          and set(before_doc.keys()) == set(after_doc.keys()),
+          "k=%r v_ok=%s diff_keys=%s" % (
+              after_doc.get("k"), after_doc.get("v") == b64(cell(5)),
+              [kk for kk in set(before_doc) | set(after_doc)
+               if kk not in ("k", "v") and before_doc.get(kk) != after_doc.get(kk)]))
+
+    # OTP-04 基准：第一次链值错误（attempts 0→1）的返回码与话术
+    reset_state(5)
+    st_base, b_base = http_call(BASE, "POST", "/api/auth/login",
+                                {"username": USERNAME, "otpCode": b64(os.urandom(32)),
+                                 "challengeToken": fresh_token()})
+    base_msg = b_base.get("message")
+
+    # 假参数来源一：本探针 B0 段在「admin 无链」时拿到的假 challenge（带真 challengeToken、假 r），
+    # 它的 token 至今未被消费过，按假 r / 假 k 派生出的 32 字节格必然对不上真链。
+    fake_cell = iterate(chain_root(PASSWORD, fake["r"], fake["iterations"]), int(fake["k"]))
+    reset_state(5)
+    st_fake, b_fake = http_call(BASE, "POST", "/api/auth/login",
+                                {"username": USERNAME, "otpCode": b64(fake_cell),
+                                 "challengeToken": fake["challengeToken"]})
+    check("B22 OTP-04a 无链时拿到的假 challenge 参数派生登录 → 401 且与 OTP-02 话术逐字一致",
+          st_base == 401 and b_base.get("code") == "INVALID_CREDENTIALS"
+          and st_fake == 401 and b_fake.get("code") == "INVALID_CREDENTIALS"
+          and base_msg and b_fake.get("message") == base_msg and not (b_fake.get("data") or {}).get("ticket"),
+          "HTTP %s/%s msg=%r vs base(%s, %r)" % (
+              st_fake, b_fake.get("code"), b_fake.get("message"), st_base, base_msg))
+
+    # 假参数来源二：拿不存在用户 challenge 的公开参数算出的格，配 admin 的有效 challenge 提交
+    _, other_ch_body = http_call(BASE, "POST", "/api/auth/login/challenge", {"username": "no-such-user"})
+    other_ch = other_ch_body.get("data") or {}
+    other_cell = iterate(chain_root(PASSWORD, other_ch["r"], other_ch["iterations"]), int(other_ch["k"]))
+    reset_state(5)
+    st_o, b_o = http_call(BASE, "POST", "/api/auth/login",
+                          {"username": USERNAME, "otpCode": b64(other_cell),
+                           "challengeToken": fresh_token()})
+    check("B23 OTP-04b 用不存在账号的假参数算出的格登录 → 同样 401 且话术逐字一致",
+          st_o == 401 and b_o.get("code") == "INVALID_CREDENTIALS"
+          and b_o.get("message") == base_msg and not (b_o.get("data") or {}).get("ticket"),
+          "HTTP %s/%s msg=%r vs %r" % (st_o, b_o.get("code"), b_o.get("message"), base_msg))
+
+    # OTP-09：相对当前游标 k=5，提交 x_(k-1)（尚未轮到）与 x_(k+1)（更早一格）都拒绝且计次
+    reset_state(5)
+    st1, b1 = http_call(BASE, "POST", "/api/auth/login",
+                        {"username": USERNAME, "otpCode": b64(cell(4)), "challengeToken": fresh_token()})
+    doc1 = probe_db["OtpChains"].find_one({"userId": user_id})
+    check("B24 OTP-09a 提交 x_(k-1)（跳号往后一格）→ 401 INVALID_CREDENTIALS、计 1 次、游标不动",
+          st1 == 401 and b1.get("code") == "INVALID_CREDENTIALS"
+          and b1.get("message") == "密码错误，还剩 2 次机会"
+          and attempts_now() == 1 and doc1["k"] == 5,
+          "HTTP %s/%s msg=%r attempts=%s k=%s" % (
+              st1, b1.get("code"), b1.get("message"), attempts_now(), doc1.get("k")))
+
+    st2, b2 = http_call(BASE, "POST", "/api/auth/login",
+                        {"username": USERNAME, "otpCode": b64(cell(6)), "challengeToken": fresh_token()})
+    doc2 = probe_db["OtpChains"].find_one({"userId": user_id})
+    check("B25 OTP-09b 提交 x_(k+1)（更早一格）→ 401 INVALID_CREDENTIALS、计 2 次、游标不动",
+          st2 == 401 and b2.get("code") == "INVALID_CREDENTIALS"
+          and b2.get("message") == "密码错误，还剩 1 次机会"
+          and attempts_now() == 2 and doc2["k"] == 5,
+          "HTTP %s/%s msg=%r attempts=%s k=%s" % (
+              st2, b2.get("code"), b2.get("message"), attempts_now(), doc2.get("k")))
+
+    # OTP-11：两个请求持各自有效的 challengeToken、并发提交同一格 x_k，单进程内连做 5 轮。
+    # 核心不变量：绝不双花（恰好 1 个 200 签票）、k 只减 1、v 恰为被提交的格子。
+    # 败者有两种正常落点（取决于它读链时对方是否已落笔）：
+    #   · 读到旧状态后在 CAS 写入时撞车 ⇒ 409 OTP_CHAIN_CONFLICT（并发冲突，不计次）；
+    #   · 读时对方已提交、拿到新 k/v 后判链值不符 ⇒ 401 INVALID_CREDENTIALS（计 1 次）。
+    # 两种情况都不允许出现第三个码或 5xx。
+    # 最终 failedLoginAttempts 只能落在 [0, 1]：若败者走 401 计次后赢家 CompleteLoginAsync
+    # 的清零随后落笔，终值就是 0（与「先输错一次再输对」语义一致）；绝不出现 >=2 或锁号。
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    race_results = []
+    for _ in range(5):
+        reset_state(5)
+        ta, tb = fresh_token(), fresh_token()
+        code = b64(cell(5))
+        barrier = threading.Barrier(3)
+
+        def submit_once(tok):
+            barrier.wait(timeout=10)
+            return http_call(BASE, "POST", "/api/auth/login",
+                             {"username": USERNAME, "otpCode": code, "challengeToken": tok})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(submit_once, ta)
+            f2 = pool.submit(submit_once, tb)
+            barrier.wait(timeout=10)
+            r1, r2 = f1.result(timeout=15), f2.result(timeout=15)
+
+        oks = [r for r in (r1, r2) if r[0] == 200]
+        losers = [r for r in (r1, r2) if r[0] != 200]
+        after_race = probe_db["OtpChains"].find_one({"userId": user_id})
+        att = attempts_now()
+        ok_shape = (len(oks) == 1 and bool((oks[0][1].get("data") or {}).get("ticket"))
+                    and len(losers) == 1
+                    and ((losers[0][0] == 409 and losers[0][1].get("code") == "OTP_CHAIN_CONFLICT")
+                         or (losers[0][0] == 401 and losers[0][1].get("code") == "INVALID_CREDENTIALS"))
+                    and att in (0, 1))
+        brief = [(r[0], r[1].get("code"), r[1].get("message")) for r in (r1, r2)]
+        race_results.append((ok_shape, after_race["k"] == 4 and after_race["v"] == b64(cell(5)),
+                             {"resp": brief, "attempts": att, "k": after_race["k"]}))
+
+    check("B26 OTP-11a 并发同交一格 ×5 轮：每轮恰 1 个 200 签票，败者仅 409 冲突或 401 链值错，attempts∈{0,1} 不锁号",
+          all(r[0] for r in race_results), "rounds=%s" % [r[2] for r in race_results if not r[0]] or race_results)
+    check("B27 OTP-11b 并发同交一格 ×5 轮：每轮 k 只减 1（5→4）、v 恰为被提交的格子，绝不推进两格",
+          all(r[1] for r in race_results), "rounds=%s" % [r[2] for r in race_results if not r[1]] or race_results)
+
+    reset_state(3)  # 还原成 B6 段留下的游标状态，保持库整洁
+
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -268,6 +268,28 @@ def run(probe_db):
     check("G1c 用 rechain 给的口令能登录", st == 200 and bool(ticket_of(b)),
           "HTTP %s / %s" % (st, b.get("code")))
 
+    # ── H. set-role 确认凭据路径（OTP-19）───────────────────────────────
+    print("\n[H] set-role 带确认凭据的新路径（OTP-19）")
+
+    st, b = login("admin", ADMIN_PW)
+    admin_ticket_h = ticket_of(b)
+    st, role_tok = confirm(admin_ticket_h, "set-role", "p8user", ADMIN_PW, "admin")
+    check("H1a set-role 的确认凭据换到了", st == 200 and bool(role_tok), "HTTP %s" % st)
+
+    st, b = http_call(BASE, "POST", "/api/auth/set-role",
+                      {"username": "p8user", "role": "AuditAdmin", "confirmToken": role_tok},
+                      ticket=admin_ticket_h)
+    role_after = (probe_db["Users"].find_one({"username": "p8user"}) or {}).get("role")
+    check("H1b 带确认凭据任免角色 → 200 且角色确实改为 AuditAdmin",
+          st == 200 and role_after == "AuditAdmin", "HTTP %s/%s role=%r" % (st, b.get("code"), role_after))
+
+    st, b = http_call(BASE, "POST", "/api/auth/set-role",
+                      {"username": "p8user", "role": "User", "confirmToken": role_tok},
+                      ticket=admin_ticket_h)
+    role_still = (probe_db["Users"].find_one({"username": "p8user"}) or {}).get("role")
+    check("H1c 同一张 set-role 确认凭据复用第二次 → 401 且角色不被二次改动",
+          st == 401 and role_still == "AuditAdmin", "HTTP %s/%s role=%r" % (st, b.get("code"), role_still))
+
 
 def main():
     probe_db = ProbeDb(DB)

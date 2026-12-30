@@ -10,8 +10,8 @@ namespace AuthServer.Services.Otp;
 /// 比 <see cref="OtpVerifyStatus"/> 多出三种，因为它们描述的是存储/编排层的事，不是数学结论：
 ///   · <see cref="NotEnrolled"/> —— 这个账号还没有链（迁移期的存量账号走这条分支）；
 ///   · <see cref="Conflict"/> —— 读到的状态在写入前被别人改掉了（并发 CAS 失败）。
-///     它与 <see cref="Mismatch"/> 必须分开：**前者可以重取 k 重试一次，后者不能重试**。
-///     混成一个值，就只能靠"再试一次也许能过"来兜，而那会把普通的口令错也变成两次尝试。
+///     它与 <see cref="Mismatch"/> 必须分开：**前者是并发撞车（上层回 409、不计次），
+///     后者是链值不符（上层回 401、计次）**。混成一个值，就会把正常的并发登录误计成口令错甚至锁号。
 /// </summary>
 public enum OtpConsumeOutcome
 {
@@ -73,8 +73,8 @@ public readonly record struct OtpConsumeResult(
 /// 两个客户端同时提交同一格时，"读 → 判 → 写"三步会双写成功，链被推进两格，
 /// 其中一格被白吃（用户少一次配额，且两边的票据都签发）。所以写入条件必须
 /// **同时**钉住 <c>userId + v + k</c>：只有读到的那一份状态还在，才允许写。
-/// 抢输的一方拿到 <see cref="OtpConsumeOutcome.Conflict"/>，由上层重取 k 重试一次 ——
-/// 注意重试不是拿同一个码再交一次（那必然失败），而是用新的 k 重算。
+/// 抢输的一方拿到 <see cref="OtpConsumeOutcome.Conflict"/>，上层回 409 OTP_CHAIN_CONFLICT
+/// （不计登录失败次数），由客户端重新获取挑战后再登录。
 /// </summary>
 public sealed class OtpChainStore : IUserDataPurger
 {
