@@ -267,6 +267,26 @@ public class FaceIdController : AuthControllerBase
             return BadRequest(resp);
         }
 
+        var candidate = await ResolveFaceIdCandidateAsync(username, action, requestLog);
+        if (candidate.Deny is not null) return candidate.Deny;
+        var user = candidate.User!;
+        var statusBefore = candidate.StatusBefore;
+
+        var outcome = await _login.LoginAsync(user.Id);
+        return outcome.Success
+            ? await CompleteFaceIdLoginAsync(user, statusBefore, req.Username, outcome, requestLog)
+            : await RejectFaceIdLoginAsync(user, statusBefore, req.Username, outcome, action, requestLog);
+    }
+
+    private sealed record FaceIdCandidate(User? User, string StatusBefore, IActionResult? Deny);
+
+    /// <summary>
+    /// 采脸前的账号与状态闸门：不存在按 FaceIdMismatch 拒绝（防枚举），
+    /// Locked 走 16 轮 CAS 自动恢复循环（预算耗尽仍 Locked 则 fail-closed 拒绝），
+    /// 最终只有 Enabled 才放行去采脸。返回最新的 StatusBefore 供后续审计使用。
+    /// </summary>
+    private async Task<FaceIdCandidate> ResolveFaceIdCandidateAsync(string username, string action, object requestLog)
+    {
         var user = await _db.Users.Find(u => u.Username == username).FirstOrDefaultAsync();
 
         // 账号不存在：与"人脸不匹配"**同码同话术**。人脸登录天然要开摄像头，
@@ -281,7 +301,7 @@ public class FaceIdController : AuthControllerBase
             };
             await _auditWriter.WriteAsync("anonymous", "anonymous", action, "N/A", requestLog, resp, "N/A",
                 username, AuditResult.Failed, AuditReason.FaceIdMismatch);
-            return Unauthorized(resp);
+            return new FaceIdCandidate(null, "N/A", Unauthorized(resp));
         }
 
         var statusBefore = user.Status.ToString();
@@ -300,8 +320,11 @@ public class FaceIdController : AuthControllerBase
                 await LogClockDriftIfAnyAsync(user, verdict, "FACEID_LOGIN", user.Username);
 
                 if (verdict.Locked || !user.LockoutEnd.HasValue)
-                    return await LockoutRejectionAsync(user, verdict, action, statusBefore, requestLog,
+                {
+                    var reject = await LockoutRejectionAsync(user, verdict, action, statusBefore, requestLog,
                         user.Username, "账号已锁定，", 401);
+                    return new FaceIdCandidate(user, statusBefore, reject);
+                }
 
                 var unlocked = await _userState.TryAutoUnlockAsync(user);
                 if (unlocked is not null)
@@ -323,7 +346,7 @@ public class FaceIdController : AuthControllerBase
                     };
                     await _auditWriter.WriteAsync("anonymous", username, action, "N/A", requestLog, gone,
                         "N/A", username, AuditResult.Failed, AuditReason.FaceIdMismatch);
-                    return Unauthorized(gone);
+                    return new FaceIdCandidate(null, "N/A", Unauthorized(gone));
                 }
                 user = reloaded;
                 statusBefore = user.Status.ToString();
@@ -334,8 +357,9 @@ public class FaceIdController : AuthControllerBase
             if (user.Status == UserStatus.Locked)
             {
                 var verdict = TimeGuard.Assess(user, TimeGuard.WallNow(), TimeGuard.UptimeMs());
-                return await LockoutRejectionAsync(user, verdict, action, statusBefore, requestLog,
+                var stillLocked = await LockoutRejectionAsync(user, verdict, action, statusBefore, requestLog,
                     user.Username, "账号已锁定，", 401);
+                return new FaceIdCandidate(user, statusBefore, stillLocked);
             }
         }
 
@@ -351,7 +375,7 @@ public class FaceIdController : AuthControllerBase
                 };
                 await _auditWriter.WriteAsync(user.Id, user.Username, action, statusBefore, requestLog, pending,
                     statusBefore, user.Username, AuditResult.Failed, AuditReason.PendingApproval);
-                return StatusCode(403, pending);
+                return new FaceIdCandidate(user, statusBefore, StatusCode(403, pending));
             }
 
             var disabled = new ApiResponse
@@ -362,72 +386,79 @@ public class FaceIdController : AuthControllerBase
             };
             await _auditWriter.WriteAsync(user.Id, user.Username, action, statusBefore, requestLog, disabled,
                 statusBefore, user.Username, AuditResult.Failed, AuditReason.AccountDisabled);
-            return StatusCode(403, disabled);
+            return new FaceIdCandidate(user, statusBefore, StatusCode(403, disabled));
         }
 
-        var outcome = await _login.LoginAsync(user.Id);
+        return new FaceIdCandidate(user, statusBefore, null);
+    }
 
-        if (outcome.Success)
+    /// <summary>识别成功收尾：字段级条件写清计数（未命中不发票据）→ 签票 → 写 LOGIN_SUCCESS 审计。</summary>
+    private async Task<IActionResult> CompleteFaceIdLoginAsync(User user, string statusBefore, string reqUsername,
+        FaceIdLoginOutcome outcome, object requestLog)
+    {
+        // 字段级条件写（Status == Enabled）：清计数/窗口 + 记 lastLoginAt。
+        // 若收尾前账号被并发冻结 / 锁定 / 注销，条件不命中 → 不发票据。
+        var updated = await _userState.CompleteLoginAsync(user.Id, DateTime.UtcNow);
+        if (updated is null)
         {
-            // 字段级条件写（Status == Enabled）：清计数/窗口 + 记 lastLoginAt。
-            // 若收尾前账号被并发冻结 / 锁定 / 注销，条件不命中 → 不发票据。
-            var updated = await _userState.CompleteLoginAsync(user.Id, DateTime.UtcNow);
-            if (updated is null)
+            var fresh = await _userState.ReloadAsync(user.Id);
+            var disabled = fresh?.Status == UserStatus.Disabled;
+            var locked = fresh?.Status == UserStatus.Locked;
+            var denied = new ApiResponse
             {
-                var fresh = await _userState.ReloadAsync(user.Id);
-                var disabled = fresh?.Status == UserStatus.Disabled;
-                var locked = fresh?.Status == UserStatus.Locked;
-                var denied = new ApiResponse
-                {
-                    Success = false,
-                    Code = disabled ? BusinessCode.AccountDisabled
-                        : locked ? BusinessCode.AccountLocked : BusinessCode.AccountNotEnabled,
-                    Message = disabled ? "账号已被禁用，请联系管理员"
-                        : locked ? "账号已锁定" : "账号状态已变化，请重新登录"
-                };
-                await _auditWriter.WriteAsync(user.Id, user.Username, AuditAction.LoginFailed, statusBefore, requestLog,
-                    denied, fresh?.Status.ToString() ?? "N/A", user.Username, AuditResult.Failed,
-                    disabled ? AuditReason.AccountDisabled
-                        : locked ? AuditReason.AccountLocked : AuditReason.AccountNotEnabled);
-                return Unauthorized(denied);
-            }
-            user = updated;
-
-            var issued = await _sessions.IssueAsync(user);
-            var ok = new ApiResponse<LoginResult>
-            {
-                Success = true,
-                Code = BusinessCode.Ok,
-                Message = "登录成功（人脸）",
-                Data = new LoginResult
-                {
-                    Username = user.Username,
-                    Status = user.Status.ToString(),
-                    Role = user.Role.ToString(),
-                    RoleLabel = UserRoles.Label(user.Role),
-                    IsAdmin = UserRoles.CanManageUsers(user.Role),
-                    Ticket = issued.Ticket,
-                    ExpiresAt = issued.Session.ExpiresAt
-                }
+                Success = false,
+                Code = disabled ? BusinessCode.AccountDisabled
+                    : locked ? BusinessCode.AccountLocked : BusinessCode.AccountNotEnabled,
+                Message = disabled ? "账号已被禁用，请联系管理员"
+                    : locked ? "账号已锁定" : "账号状态已变化，请重新登录"
             };
-
-            // 审计里记"第二因子 = FACEID"，让审计员能区分"口令登录"与"人脸登录"；
-            // 两个模型的相似度都只进审计（对用户没有意义，对事后判断"是不是擦边通过"
-            // 以及"是不是 SFace 那一票否决的"有用）。
-            await _auditWriter.WriteAsync(user.Id, user.Username, AuditAction.LoginSuccess, statusBefore,
-                new { req.Username, Similarity = outcome.Similarity, SFaceSimilarity = outcome.SFaceSimilarity },
-                new
-                {
-                    user.Username,
-                    user.Status,
-                    Role = user.Role.ToString(),
-                    TicketIssued = true,
-                    SecondFactor = "FACEID"
-                },
-                user.Status.ToString(), user.Username, AuditResult.Success);
-            return Ok(ok);
+            await _auditWriter.WriteAsync(user.Id, user.Username, AuditAction.LoginFailed, statusBefore, requestLog,
+                denied, fresh?.Status.ToString() ?? "N/A", user.Username, AuditResult.Failed,
+                disabled ? AuditReason.AccountDisabled
+                    : locked ? AuditReason.AccountLocked : AuditReason.AccountNotEnabled);
+            return Unauthorized(denied);
         }
+        user = updated;
 
+        var issued = await _sessions.IssueAsync(user);
+        var ok = new ApiResponse<LoginResult>
+        {
+            Success = true,
+            Code = BusinessCode.Ok,
+            Message = "登录成功（人脸）",
+            Data = new LoginResult
+            {
+                Username = user.Username,
+                Status = user.Status.ToString(),
+                Role = user.Role.ToString(),
+                RoleLabel = UserRoles.Label(user.Role),
+                IsAdmin = UserRoles.CanManageUsers(user.Role),
+                Ticket = issued.Ticket,
+                ExpiresAt = issued.Session.ExpiresAt
+            }
+        };
+
+        // 审计里记"第二因子 = FACEID"，让审计员能区分"口令登录"与"人脸登录"；
+        // 两个模型的相似度都只进审计（对用户没有意义，对事后判断"是不是擦边通过"
+        // 以及"是不是 SFace 那一票否决的"有用）。
+        await _auditWriter.WriteAsync(user.Id, user.Username, AuditAction.LoginSuccess, statusBefore,
+            new { Username = reqUsername, Similarity = outcome.Similarity, SFaceSimilarity = outcome.SFaceSimilarity },
+            new
+            {
+                user.Username,
+                user.Status,
+                Role = user.Role.ToString(),
+                TicketIssued = true,
+                SecondFactor = "FACEID"
+            },
+            user.Status.ToString(), user.Username, AuditResult.Success);
+        return Ok(ok);
+    }
+
+    /// <summary>识别失败收尾：按业务码决定是否计次，返回双模型分数（含小写 sfaceSimilarity 契约键）并写失败审计。</summary>
+    private async Task<IActionResult> RejectFaceIdLoginAsync(User user, string statusBefore, string reqUsername,
+        FaceIdLoginOutcome outcome, string action, object requestLog)
+    {
         // 失败：计次与否**只看码**（与录入侧同一套规则）。
         var auditReason = FaceIdCodes.ToAuditReason(outcome.BusinessCode);
         var counted = FaceIdCodes.IsCounted(auditReason);
@@ -456,7 +487,7 @@ public class FaceIdController : AuthControllerBase
             }
         };
         await _auditWriter.WriteAsync(user.Id, user.Username, action, statusBefore,
-            new { req.Username, Similarity = outcome.Similarity, SFaceSimilarity = outcome.SFaceSimilarity },
+            new { Username = reqUsername, Similarity = outcome.Similarity, SFaceSimilarity = outcome.SFaceSimilarity },
             body, statusBefore, user.Username,
             AuditResult.Failed, lockMessage is null ? auditReason : AuditReason.AccountLocked);
         return Unauthorized(body);

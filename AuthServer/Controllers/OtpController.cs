@@ -227,7 +227,20 @@ public class OtpController : AuthControllerBase
 
         // ── 核销一格 ──
         var consumed = await _chains.ConsumeAsync(user.Id, req.OtpCode);
+        var consumeDeny = await RejectReconfirmConsumeAsync(user, consumed, purpose, target,
+            failAction, statusBefore, requestLog);
+        if (consumeDeny is not null) return consumeDeny;
 
+        return await IssueConfirmTicketAsync(user, purpose, target, consumed, action, statusBefore, requestLog);
+    }
+
+    /// <summary>
+    /// Reconfirm 的核销失败分支统一出口：返回非 null 表示本次请求已被拒绝并写好审计；
+    /// 返回 null 表示核销成功、继续签发确认凭据。
+    /// </summary>
+    private async Task<IActionResult?> RejectReconfirmConsumeAsync(User user, OtpConsumeResult consumed,
+        string purpose, string target, string failAction, string statusBefore, object requestLog)
+    {
         switch (consumed.Outcome)
         {
             case OtpConsumeOutcome.NotEnrolled:
@@ -303,7 +316,13 @@ public class OtpController : AuthControllerBase
                 }
         }
 
-        // ── 成功 ──
+        return null;
+    }
+
+    /// <summary>核销成功后的收尾：写 OTP_CONSUME 审计、清节流计数、签发确认凭据并写 OtpReconfirm 成功审计。</summary>
+    private async Task<IActionResult> IssueConfirmTicketAsync(User user, string purpose, string target,
+        OtpConsumeResult consumed, string action, string statusBefore, object requestLog)
+    {
         // 核销这一格必须可追溯（§8.3 第 3 条）：审计里要能回答"这一格被谁、为什么吃掉"。
         // 它与登录的 OTP_CONSUME 共用动作码，靠 Purpose 区分 —— 这样"某格去哪了"
         // 只需要查一个动作码，而不必在两处拼结果。

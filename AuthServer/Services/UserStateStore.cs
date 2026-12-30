@@ -35,8 +35,9 @@ public sealed record RecordFailureResult(
     DateTime UptimeImpliedNow);
 
 /// <summary>
-/// `Users` 集合的**唯一原子写入口**：所有状态迁移都走字段级条件更新（CAS），
-/// 不再有整篇 <c>ReplaceOneAsync</c>。
+/// `Users` 集合**状态/标记字段的唯一写入口**：所有状态迁移都走字段级更新（CAS 或条件单字段写），
+/// 不再有整篇 <c>ReplaceOneAsync</c>。控制器（含基类）一律通过本类改状态；
+/// 仅注册/建号的建档（Insert）与注销/建号回滚的删档（Delete）由对应控制器负责，不在本类范围内。
 ///
 /// ── 为什么必须这样（并发审计 H1）────────────────────────────
 /// 整篇替换的前提是"读出来的快照仍是最新"，但登录失败计数、自动解锁、
@@ -339,6 +340,30 @@ public sealed class UserStateStore
         return await _users.UpdateOneAsync(
             Builders<User>.Filter.Eq(u => u.Id, userId),
             ResetAttemptsUpdate());
+    }
+
+    /// <summary>
+    /// 时钟背离已留痕：只把 <c>LockoutDriftLogged</c> 单字段幂等置 true。
+    /// 供锁定拒绝与改密/重置闸门共用，控制器不再直写 Users.UpdateOneAsync。
+    /// </summary>
+    public async Task MarkLockoutDriftLoggedAsync(string userId)
+    {
+        await _users.UpdateOneAsync(
+            Builders<User>.Filter.Eq(u => u.Id, userId)
+            & Builders<User>.Filter.Ne(u => u.LockoutDriftLogged, true),
+            Builders<User>.Update.Set(u => u.LockoutDriftLogged, true));
+    }
+
+    /// <summary>
+    /// 链重建成功后单字段 Unset 旧 <c>passwordHash</c>。
+    /// 调用方须先把内存副本 <c>PasswordHash</c> 置 null；本方法抛出的写异常由调用方旁路处理
+    /// （链已重建成功，残留旧哈希不推翻本次结果）。
+    /// </summary>
+    public async Task ClearLegacyPasswordHashAsync(string userId)
+    {
+        await _users.UpdateOneAsync(
+            Builders<User>.Filter.Eq(u => u.Id, userId),
+            Builders<User>.Update.Unset(u => u.PasswordHash));
     }
 
     /// <summary>清空失败计数 / 锁定 / 窗口锚点的公共字段集（$set，不触碰其它字段）。</summary>

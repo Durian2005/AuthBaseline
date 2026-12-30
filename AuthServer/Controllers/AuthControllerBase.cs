@@ -155,8 +155,7 @@ public abstract class AuthControllerBase : ControllerBase
             trigger, target, verdict.RemainingSeconds);
 
         user.LockoutDriftLogged = true;
-        await _db.Users.UpdateOneAsync(u => u.Id == user.Id,
-            Builders<User>.Update.Set(u => u.LockoutDriftLogged, true));
+        await _userState.MarkLockoutDriftLoggedAsync(user.Id);
     }
 
     /**

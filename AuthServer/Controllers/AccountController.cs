@@ -475,31 +475,9 @@ public class AccountController : AuthControllerBase
 
         var statusBefore = user.Status.ToString();
 
-        if (user.Status == UserStatus.Pending)
-        {
-            var resp = new ApiResponse { Success = false, Code = BusinessCode.PendingApproval, Message = "账号待审核，暂不能重置密码" };
-            await _auditWriter.WriteAsync(user.Id, user.Username, failedAction, statusBefore, requestLog, resp, statusBefore,
-                username, AuditResult.Failed, AuditReason.PendingApproval);
-            return StatusCode(403, resp);
-        }
-
-        if (user.Status == UserStatus.Disabled)
-        {
-            var resp = new ApiResponse { Success = false, Code = BusinessCode.AccountDisabled, Message = "账号已被禁用，无法重置密码" };
-            await _auditWriter.WriteAsync(user.Id, user.Username, failedAction, statusBefore, requestLog, resp, statusBefore,
-                username, AuditResult.Failed, AuditReason.AccountDisabled);
-            return StatusCode(403, resp);
-        }
-
-        if (user.Status == UserStatus.Locked && user.LockoutEnd.HasValue)
-        {
-            var verdict = TimeGuard.Assess(user, TimeGuard.WallNow(), TimeGuard.UptimeMs());
-            await LogClockDriftIfAnyAsync(user, verdict, "RESET_PASSWORD", username);
-
-            if (verdict.Locked)
-                return await LockoutRejectionAsync(user, verdict, failedAction, statusBefore,
-                    requestLog, username, "账号处于锁定状态，请 ", 423);
-        }
+        var gateDeny = await PasswordChangeStateGateAsync(user, failedAction, statusBefore, requestLog,
+            username, "RESET_PASSWORD", "重置密码");
+        if (gateDeny is not null) return gateDeny;
 
         var verify = await _codes.VerifyAsync(username, EmailCodePurpose.Reset, req.Code, email);
         if (!verify.Success)
@@ -609,102 +587,16 @@ public class AccountController : AuthControllerBase
         // 不能靠"还能算出一格链值"来改密 —— 否则冻结与锁定只挡住了登录入口，
         // 当事人照样能把口令换掉（改完仍登不进，但链已被重写）。
         // 锁定已到期则放行，成功后的收尾会清掉残余的锁状态。
-        if (user.Status == UserStatus.Pending)
-        {
-            var resp = new ApiResponse { Success = false, Code = BusinessCode.PendingApproval, Message = "账号待审核，暂不能修改密码" };
-            await _auditWriter.WriteAsync(user.Id, user.Username, failAction, statusBefore, requestLog, resp, statusBefore,
-                sanitizedUsername, AuditResult.Failed, AuditReason.PendingApproval);
-            return StatusCode(403, resp);
-        }
-
-        if (user.Status == UserStatus.Disabled)
-        {
-            var resp = new ApiResponse { Success = false, Code = BusinessCode.AccountDisabled, Message = "账号已被禁用，无法修改密码" };
-            await _auditWriter.WriteAsync(user.Id, user.Username, failAction, statusBefore, requestLog, resp, statusBefore,
-                sanitizedUsername, AuditResult.Failed, AuditReason.AccountDisabled);
-            return StatusCode(403, resp);
-        }
-
-        if (user.Status == UserStatus.Locked && user.LockoutEnd.HasValue)
-        {
-            var verdict = TimeGuard.Assess(user, TimeGuard.WallNow(), TimeGuard.UptimeMs());
-            await LogClockDriftIfAnyAsync(user, verdict, "CHANGE_PASSWORD", sanitizedUsername);
-
-            if (verdict.Locked)
-                return await LockoutRejectionAsync(user, verdict, failAction, statusBefore,
-                    requestLog, sanitizedUsername, "账号处于锁定状态，请 ", 423);
-        }
+        var gateDeny = await PasswordChangeStateGateAsync(user, failAction, statusBefore, requestLog,
+            sanitizedUsername, "CHANGE_PASSWORD", "修改密码");
+        if (gateDeny is not null) return gateDeny;
 
         // 本端点**匿名**（没有票据可依）：唯一的身份证明就是"能算出一格仍然有效的链值"。
         // 旧口令明文早已不上网 —— 客户端在本机把它折叠成 x_k 再提交。
 
-        // ① 先消费挑战：一次性、绑用户名、有 TTL。顺序与登录一致 ——
-        //    放在最前面是为了"无论后面成败，这张票都不能再用"。
-        var (challengeUsername, challengeError) = _challenges.Consume(req.OldChallengeToken);
-        if (challengeError is not null
-            || !string.Equals(challengeUsername, user.Username, StringComparison.Ordinal))
-        {
-            var resp = new ApiResponse
-            {
-                Success = false,
-                Code = BusinessCode.OtpChallengeInvalid,
-                Message = "改密请求已失效，请重新发起"
-            };
-            await _auditWriter.WriteAsync(user.Id, user.Username, failAction, statusBefore, requestLog, resp,
-                statusBefore, sanitizedUsername, AuditResult.Failed, AuditReason.OtpChallengeInvalid);
-            return Unauthorized(resp);
-        }
-
-        // ② 核销一格
-        var consumed = await _chains.ConsumeAsync(user.Id, req.OldOtpCode);
-
-        // 未建链 / 链畸形：对外与"旧密码错误"**逐字一致**。
-        // 这个端点是匿名的，承认"这个账号有链 / 链坏了"就是一条比"账号存在"更细的枚举信息。
-        if (consumed.Outcome is OtpConsumeOutcome.NotEnrolled or OtpConsumeOutcome.Malformed)
-        {
-            var resp = new ApiResponse { Success = false, Code = BusinessCode.InvalidCredentials, Message = "旧密码错误" };
-            await _auditWriter.WriteAsync(user.Id, user.Username, failAction, statusBefore, requestLog, resp,
-                statusBefore, sanitizedUsername, AuditResult.Failed,
-                consumed.Outcome == OtpConsumeOutcome.Malformed
-                    ? AuditReason.OtpChainMalformed
-                    : AuditReason.OtpNotEnrolled);
-            return Unauthorized(resp);
-        }
-
-        if (consumed.Outcome == OtpConsumeOutcome.Exhausted)
-        {
-            // 凭据是真的、链没了。必须回"需重建"，否则用户会反复重输旧口令。
-            var resp = new ApiResponse
-            {
-                Success = false,
-                Code = BusinessCode.OtpChainExhausted,
-                Message = "本账号的一次性口令已用尽，请用邮箱验证码重置口令"
-            };
-            await _auditWriter.WriteAsync(user.Id, user.Username, failAction, statusBefore, requestLog, resp,
-                statusBefore, sanitizedUsername, AuditResult.Failed, AuditReason.OtpChainExhausted);
-            return Unauthorized(resp);
-        }
-
-        if (consumed.Outcome == OtpConsumeOutcome.Conflict)
-        {
-            var resp = new ApiResponse
-            {
-                Success = false,
-                Code = BusinessCode.OtpChainConflict,
-                Message = "改密请求发生并发冲突，请重试"
-            };
-            await _auditWriter.WriteAsync(user.Id, user.Username, failAction, statusBefore, requestLog, resp,
-                statusBefore, sanitizedUsername, AuditResult.Failed, AuditReason.OtpChainConflict);
-            return Conflict(resp);
-        }
-
-        if (consumed.Outcome == OtpConsumeOutcome.Mismatch)
-        {
-            var resp = new ApiResponse { Success = false, Code = BusinessCode.InvalidCredentials, Message = "旧密码错误" };
-            await _auditWriter.WriteAsync(user.Id, user.Username, failAction, statusBefore, requestLog, resp,
-                statusBefore, sanitizedUsername, AuditResult.Failed, AuditReason.WrongOldPassword);
-            return Unauthorized(resp);
-        }
+        var oldChainDeny = await DenyOldChainForChangePasswordAsync(user, req.OldOtpCode, req.OldChallengeToken,
+            failAction, statusBefore, requestLog, sanitizedUsername);
+        if (oldChainDeny is not null) return oldChainDeny;
 
         // ── ③「新旧口令相同」这一条 P8 起由**客户端**判定 ──
         // 服务端已经没有"当前口令"可比：库里的链是一串哈希迭代的结果，
@@ -756,6 +648,121 @@ public class AccountController : AuthControllerBase
         return Ok(response);
     }
 
+    /// <summary>
+    /// 改密 / 重置共用的状态闸门：Pending → 403 PENDING_APPROVAL、Disabled → 403 ACCOUNT_DISABLED、
+    /// Locked 且锁定期未过 → 423 ACCOUNT_LOCKED（锁定到期放行并留时钟背离痕）。
+    /// 返回 null 表示放行；actionVerb 只用于拼话术（"修改密码" / "重置密码"），保持逐字一致。
+    /// </summary>
+    private async Task<IActionResult?> PasswordChangeStateGateAsync(User user, string failAction,
+        string statusBefore, object requestLog, string target, string clockTrigger, string actionVerb)
+    {
+        if (user.Status == UserStatus.Pending)
+        {
+            var resp = new ApiResponse { Success = false, Code = BusinessCode.PendingApproval, Message = $"账号待审核，暂不能{actionVerb}" };
+            await _auditWriter.WriteAsync(user.Id, user.Username, failAction, statusBefore, requestLog, resp, statusBefore,
+                target, AuditResult.Failed, AuditReason.PendingApproval);
+            return StatusCode(403, resp);
+        }
+
+        if (user.Status == UserStatus.Disabled)
+        {
+            var resp = new ApiResponse { Success = false, Code = BusinessCode.AccountDisabled, Message = $"账号已被禁用，无法{actionVerb}" };
+            await _auditWriter.WriteAsync(user.Id, user.Username, failAction, statusBefore, requestLog, resp, statusBefore,
+                target, AuditResult.Failed, AuditReason.AccountDisabled);
+            return StatusCode(403, resp);
+        }
+
+        if (user.Status == UserStatus.Locked && user.LockoutEnd.HasValue)
+        {
+            var verdict = TimeGuard.Assess(user, TimeGuard.WallNow(), TimeGuard.UptimeMs());
+            await LogClockDriftIfAnyAsync(user, verdict, clockTrigger, target);
+
+            if (verdict.Locked)
+                return await LockoutRejectionAsync(user, verdict, failAction, statusBefore,
+                    requestLog, target, "账号处于锁定状态，请 ", 423);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// ChangePassword 的旧凭据核销段：消费一次性挑战 → 核销一格链值。
+    /// 返回非 null 表示已写审计并返回拒绝响应；返回 null 表示旧链值核销成功。
+    /// </summary>
+    private async Task<IActionResult?> DenyOldChainForChangePasswordAsync(User user, string oldOtpCode,
+        string oldChallengeToken, string failAction, string statusBefore, object requestLog, string target)
+    {
+        // ① 先消费挑战：一次性、绑用户名、有 TTL。顺序与登录一致 ——
+        //    放在最前面是为了"无论后面成败，这张票都不能再用"。
+        var (challengeUsername, challengeError) = _challenges.Consume(oldChallengeToken);
+        if (challengeError is not null
+            || !string.Equals(challengeUsername, user.Username, StringComparison.Ordinal))
+        {
+            var resp = new ApiResponse
+            {
+                Success = false,
+                Code = BusinessCode.OtpChallengeInvalid,
+                Message = "改密请求已失效，请重新发起"
+            };
+            await _auditWriter.WriteAsync(user.Id, user.Username, failAction, statusBefore, requestLog, resp,
+                statusBefore, target, AuditResult.Failed, AuditReason.OtpChallengeInvalid);
+            return Unauthorized(resp);
+        }
+
+        // ② 核销一格
+        var consumed = await _chains.ConsumeAsync(user.Id, oldOtpCode);
+
+        // 未建链 / 链畸形：对外与"旧密码错误"**逐字一致**。
+        // 这个端点是匿名的，承认"这个账号有链 / 链坏了"就是一条比"账号存在"更细的枚举信息。
+        if (consumed.Outcome is OtpConsumeOutcome.NotEnrolled or OtpConsumeOutcome.Malformed)
+        {
+            var resp = new ApiResponse { Success = false, Code = BusinessCode.InvalidCredentials, Message = "旧密码错误" };
+            await _auditWriter.WriteAsync(user.Id, user.Username, failAction, statusBefore, requestLog, resp,
+                statusBefore, target, AuditResult.Failed,
+                consumed.Outcome == OtpConsumeOutcome.Malformed
+                    ? AuditReason.OtpChainMalformed
+                    : AuditReason.OtpNotEnrolled);
+            return Unauthorized(resp);
+        }
+
+        if (consumed.Outcome == OtpConsumeOutcome.Exhausted)
+        {
+            // 凭据是真的、链没了。必须回"需重建"，否则用户会反复重输旧口令。
+            var resp = new ApiResponse
+            {
+                Success = false,
+                Code = BusinessCode.OtpChainExhausted,
+                Message = "本账号的一次性口令已用尽，请用邮箱验证码重置口令"
+            };
+            await _auditWriter.WriteAsync(user.Id, user.Username, failAction, statusBefore, requestLog, resp,
+                statusBefore, target, AuditResult.Failed, AuditReason.OtpChainExhausted);
+            return Unauthorized(resp);
+        }
+
+        if (consumed.Outcome == OtpConsumeOutcome.Conflict)
+        {
+            var resp = new ApiResponse
+            {
+                Success = false,
+                Code = BusinessCode.OtpChainConflict,
+                Message = "改密请求发生并发冲突，请重试"
+            };
+            await _auditWriter.WriteAsync(user.Id, user.Username, failAction, statusBefore, requestLog, resp,
+                statusBefore, target, AuditResult.Failed, AuditReason.OtpChainConflict);
+            return Conflict(resp);
+        }
+
+        if (consumed.Outcome == OtpConsumeOutcome.Mismatch)
+        {
+            var resp = new ApiResponse { Success = false, Code = BusinessCode.InvalidCredentials, Message = "旧密码错误" };
+            await _auditWriter.WriteAsync(user.Id, user.Username, failAction, statusBefore, requestLog, resp,
+                statusBefore, target, AuditResult.Failed, AuditReason.WrongOldPassword);
+            return Unauthorized(resp);
+        }
+
+        return null;
+    }
+
     /* ==================== 口令变更后的链重建（P6） ==================== */
 
     /**
@@ -794,8 +801,7 @@ public class AccountController : AuthControllerBase
             user.PasswordHash = null;
             try
             {
-                await _db.Users.UpdateOneAsync(Builders<User>.Filter.Eq(u => u.Id, user.Id),
-                    Builders<User>.Update.Unset(u => u.PasswordHash));
+                await _userState.ClearLegacyPasswordHashAsync(user.Id);
             }
             catch (Exception ex)
             {
