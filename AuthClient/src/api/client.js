@@ -67,9 +67,12 @@ export class ApiError extends Error {
 /* ---------------- 会话票据 ----------------
  * 后端签发的不透明随机票据，管理员接口需通过 Authorization: Bearer 携带。
  *
- * 为什么放在内存 + localStorage：
- *   管理员接口必须有它才能通过，刷新页面不该要求重新登录；
- *   但它终究是凭证，登出时务必调用后端吊销并清空本地副本。
+ * 为什么放在内存 + localStorage（刻意取舍，非遗漏）：
+ *   浏览器端刷新页面不该要求重新登录，所以保留本地持久化（桌面端则由 WebView2 持久化）。
+ *   只存服务端签发的**不透明随机票据** —— 口令、链值、x₀ 一律不进 localStorage
+ *   （链值每次只在登录内存中现算，见 api/otp.js 注释）。
+ *   安全边界靠服务端票据哈希落库 + 页面 CSP + 登出/改密/角色变更时服务端吊销并清空本地副本；
+ *   若改为纯 sessionStorage/内存虽能减少关机后残留，但会改变"关窗重开仍在线"的既有行为，需另行评估。
  */
 const TICKET_KEY = 'auth.ticket'
 let ticket = null
@@ -112,10 +115,11 @@ async function request(path, { method = 'GET', body, signal } = {}) {
     })
   } catch (err) {
     if (err?.name === 'AbortError') throw err
+    // 错误提示显示**本次真实请求的源地址**：桌面端是 sidecar 下发的 BACKEND_BASE，
+    // 浏览器同源时取当前页面 origin（后端端口可配，写死 localhost:5007 会误导排障）。
+    const targetOrigin = BACKEND_BASE || (typeof window !== 'undefined' && window.location?.origin) || ''
     throw new ApiError(
-      `无法连接后端服务。请确认 MongoDB 已启动、后端进程正在运行${
-        BACKEND_BASE ? `（${BACKEND_BASE}）` : '（http://localhost:5007）'
-      }。`,
+      `无法连接后端服务。请确认 MongoDB 已启动、后端进程正在运行${targetOrigin ? `（${targetOrigin}）` : ''}。`,
       { kind: 'network', status: 0 }
     )
   }
