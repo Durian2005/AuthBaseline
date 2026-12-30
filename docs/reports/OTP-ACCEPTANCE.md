@@ -92,7 +92,7 @@
 | 角色 92 / 锁定 40 / 人脸 2FA 93 / SoD 50 / poller 15 / FaceId 98 / 批量 58 | 全部通过 |
 | OTP 探针 P2–P8 | 26 / 22（桩，见 §E）/ 25 / 54 / 47 / 25 / 25，全部通过 |
 | 挑战签名 `otp_challenge_proof_probe` | 10 项全部通过 |
-| xUnit | 全部通过（当前 **327**；`OtpVerifierTests` 41 + `OtpOptionsTests` 17 + `OtpChallengeStoreTests` 11 + `OtpChallengeKeyTests` 8 + `OtpConfirmStoreTests` 16 + `OtpReconfirmThrottleTests` 8，覆盖 OTP-08/09/10 的离线语义、配置自检、挑战与确认凭据的一次性、节流窗口与封禁到期、挑战签名的跨实现向量） |
+| xUnit | 全部通过（全项目当前 **328**；`OtpVerifierTests` 41 + `OtpOptionsTests` 17 + `OtpChallengeStoreTests` 11 + `OtpChallengeKeyTests` 8 + `OtpConfirmStoreTests` 16 + `OtpReconfirmThrottleTests` 8，覆盖 OTP-08/09/10 的离线语义、配置自检、挑战与确认凭据的一次性、节流窗口与封禁到期、挑战签名的跨实现向量） |
 | 前端 | `npm run lint` 0/0，build 通过；`dist` 与 `wwwroot` 逐字节一致 |
 | 桌面壳 | Rust 单测 **10** 项（含跨实现固定向量与 3 条签名用例）；界面级 E2E 12 项（真实 WebView2 + 真实 IPC） |
 | 人脸 2FA 与纯人脸登录 | 行为与改造前一致 |
@@ -135,16 +135,16 @@
 | OTP-01 正确口令登录 | ✅ 自动 | `otp_p2_probe.py` A2 / A5 |
 | OTP-02 错误口令话术 | ✅ 自动 | A1（`密码错误，还剩 2 次机会`） |
 | OTP-03 未知用户名的 challenge | ✅ 自动 | B3 / B4（字段集合与随机性） |
-| OTP-04 用假参数登录 | ⬜ 未覆盖 | 假参数算不出可通过的格，本轮未单独断言 |
+| OTP-04 用假参数登录 | ✅ 自动 | `otp_p2_probe.py` B22 / B23（无链时拿到的假 challenge 按假 `r` 派生、不存在账号假参数算出的格：均 401 `INVALID_CREDENTIALS`，话术与 OTP-02 基准逐字一致且不签票） |
 | OTP-05 登录响应不含链内部值 | ✅ 自动 | `otp_p7_probe.py` A5（响应体里扫链内部值，命中即失败） |
-| OTP-06 登录后 `k` 减 1 / `v` 变化 | ✅ 部分 | B9 只断言 `k` 与 `v`；其余字段不变未逐项比对 |
+| OTP-06 登录后 `k` 减 1 / `v` 变化 | ✅ 自动 | `otp_p2_probe.py` B9 / B21（B21 前后读取 `OtpChains` 整条记录比对：仅 `k` 减 1、`v` 变为提交的格子，其余 10 个字段与键集合全部不变） |
 | OTP-08 重放上一格 | ✅ 自动 | B11（且计 1 次失败） |
-| OTP-09 相邻格 | ✅ 部分 | B13 只测了"下一格"；上一格由单测 `AdjacentCells_Rejected` 覆盖 |
+| OTP-09 相邻格 | ✅ 自动 | `otp_p2_probe.py` B13 / B24 / B25（相对游标 `k` 提交 `x_(k-1)` 与 `x_(k+1)` 均 401 `INVALID_CREDENTIALS`、按次计失败、游标不动）+ 单测 `AdjacentCells_Rejected` |
 | OTP-10 用尽后的回答 | ✅ 自动 | B15 / B16（`OTP_CHAIN_EXHAUSTED` 且不计次） |
-| OTP-11 并发同交一格 | ⬜ 未覆盖 | 单条 CAS 语义由 P1 冒烟验证；并发风暴留给 P4 的续期用例 |
+| OTP-11 并发同交一格 | ✅ 自动 | `otp_p2_probe.py` B26 / B27（单次运行内连测 5 轮，连跑 10 次共 50 轮无抖动：每轮恰 1 个 200 签票、`k` 只减 1、`v` 恰为被提交的格子；败者落 409 `OTP_CHAIN_CONFLICT`（CAS 撞车，不计次）或迟读新状态后的 401 链值错，最终失败计数 ∈ {0,1}，绝不推进两格或锁号） |
 | OTP-20 无链账号的登录话术 | ✅ 自动 | `otp_p8_probe.py` E1（401 + 与"口令错误"逐字一致）、`pepper_probe` [2] |
 | OTP-21 `--rechain` 之后链可用 | ✅ 自动 | `otp_p8_probe.py` G1a–G1c（退出码 0、建链、新口令可登录） |
-| OTP-22 启动日志点名未迁移账号 | ⬜ 手工 | 无自动化断言；升级存量库时看一次启动日志 |
+| OTP-22 启动日志点名未迁移账号 | ⚠️ 未实现（非测试遗漏） | 2026-12-30 核查代码：`Program.cs` 启动日志段无此扫描，全后端除 `--rechain` 子命令外无读取 `Users.PasswordHash` 判断"有哈希没链"的逻辑。即设计/手册中该项提醒未落进代码；需先补该启动检查功能，再补自动化断言 |
 | ~~迁移失败不阻断登录~~ | ☑ 随懒迁移退场 | 懒迁移已删除（§E），`otp_p3_probe.py` 现为桩 |
 | OTP-12 到续期线后换链 | ✅ 自动 | `otp_p4_probe.py` C1–C4（`generation+1`、`k` 回 `N-1`、参数继承旧链） |
 | OTP-13 续期后旧链立即失效 | ✅ 自动 | D1（旧种子算出的格 401）/ D2（新种子 200） |
@@ -153,7 +153,7 @@
 | OTP-16 删除人脸需链值再认证 | ✅ 部分 | 服务端已就绪（`face/delete` 带确认凭据 → 200）；界面上的"点一下自动完成"已由 P7 交付 |
 | OTP-17 再认证失败不改登录计数 | ✅ 自动 | `otp_p5_probe.py` 7.3 / 7.4（5 次失败后计数仍 0、也未被锁） |
 | OTP-18 确认凭据一次性 | ✅ 自动 | 3.2（自己的端点用第二次）/ 6.2（被人试过之后原主也不能用） |
-| OTP-19 建号 / 任免同规则 | ✅ 部分 | 4.2（用确认凭据建出账号，**未传操作者口令**）、8.10 / 8.12（旧路径仍 401）；`set-role` 的新路径未单独驱动 |
+| OTP-19 建号 / 任免同规则 | ✅ 自动 | `otp_p5_probe.py` 4.2、`otp_p8_probe.py` D2a / D2b / H1a–H1c（`create-account` 与 `set-role` 带 `confirmToken` 均 200 且落库，**不传操作者口令**；`set-role` 同一张凭据复用第二次 401 且角色不再变） |
 | OTP-28 用途绑定 | ✅ 自动 | 3.3 / 3.4 |
 | OTP-29 目标绑定 | ✅ 自动 | 3.5 / 3.6 |
 | OTP-30 过期 | ✅ 自动 | 5.1–5.3（TTL 压到 3 秒真测一次） |
