@@ -44,9 +44,11 @@ P8 的交付物是一堆"删除"，而删除最难验收 —— 代码里搜不�
 只碰 `AuthBaselineOtpP8Probe`（过守卫），结束时 drop；真实库连读都不读。
 """
 import base64
+import copy
 import hashlib
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -291,6 +293,120 @@ def run(probe_db):
           st == 401 and role_still == "AuditAdmin", "HTTP %s/%s role=%r" % (st, b.get("code"), role_still))
 
 
+def decode_log_file(path):
+    raw = open(path, "rb").read()
+    for enc in ("utf-8", "gbk", "cp936"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def run_otp22_startup_check(probe_db, proc):
+    """OTP-22：构造三类账号后重启两次后端，验证启动日志点名行为及其缺席条件。
+
+    三类账号：
+      · legacy_hash_only   —— 有 passwordHash、无链 ⇒ 应被点名；
+      · hash_but_chained   —— 有 passwordHash、但已建链 ⇒ 不应被点名（前置数据必须真实）；
+      · clean_no_hash      —— 无 passwordHash、已建链 ⇒ 不应被点名。
+    第二轮给 legacy_hash_only 建链并清除 passwordHash（等价 --rechain 完成态）后再重启，
+    验证「无此类账号时不出现该段」。全程只写 Probe 库，绝不动真实库。
+    """
+    print("\n[I] OTP-22 启动日志点名「有哈希、没链」账号")
+
+    env_extra = {
+        "AUTHBASELINE_REQUIRE_HTTPS": "false",
+        "AUTHBASELINE_OTP_LENGTH": str(CHAIN_N),
+        "AUTHBASELINE_OTP_KDF_ITERATIONS": str(CHAIN_ITER),
+        "AUTHBASELINE_EMAIL_PROVIDER": "Console",
+    }
+    log_dir = os.path.join(ROOT, "tools", "buildlogs")
+    os.makedirs(log_dir, exist_ok=True)
+
+    def restart(old_proc, log_name):
+        stop_backend(old_proc)
+        # 等端口确实释放再启新进程，避免新进程 bind 失败
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            with socket.socket() as s:
+                s.settimeout(0.5)
+                if s.connect_ex(("127.0.0.1", PORT)) != 0:
+                    break
+            time.sleep(0.3)
+        p = start_backend(EXE, PORT, DB, extra_env=env_extra,
+                          log_dir=log_dir, log_name=log_name)
+        require_backend_ready(BASE, p, timeout_s=90)
+        return p, decode_log_file(os.path.join(log_dir, log_name))
+
+    tpl_user = copy.deepcopy(probe_db["Users"].find_one({"username": "p8user"}))
+    tpl_user.pop("_id", None)
+    tpl_chain = copy.deepcopy(probe_db["OtpChains"].find_one({}) or {
+        "algorithm": "SHA256", "kdf": "PBKDF2-HMACSHA256", "kdfIterations": CHAIN_ITER,
+        "length": CHAIN_N, "v": b64(os.urandom(32)), "createdAt": None, "generation": 1,
+    })
+    tpl_chain.pop("_id", None)
+
+    def make_chain_doc(uid, name):
+        c = copy.deepcopy(tpl_chain)
+        c.update({
+            "userId": uid, "username": name, "k": 5,
+            "r": base64.b32encode(os.urandom(20)).decode("ascii"),
+            "v": b64(os.urandom(32)),
+        })
+        return c
+
+    def make_user(name, with_hash, with_chain):
+        doc = copy.deepcopy(tpl_user)
+        doc["username"] = name
+        doc["status"] = "Enabled"
+        doc.pop("email", None)
+        if with_hash:
+            doc["passwordHash"] = "v2$probe$fixture$" + ("a" * 32)
+        else:
+            doc.pop("passwordHash", None)
+        uid = str(probe_db["Users"].insert_one(doc).inserted_id)
+        if with_chain:
+            probe_db["OtpChains"].insert_one(make_chain_doc(uid, name))
+        return uid
+
+    make_user("legacy_hash_only", with_hash=True, with_chain=False)
+    uid_chained = make_user("hash_but_chained", with_hash=True, with_chain=True)
+    make_user("clean_no_hash", with_hash=False, with_chain=True)
+
+    chained_doc = probe_db["Users"].find_one({"username": "hash_but_chained"}) or {}
+    pre_ok = bool(chained_doc.get("passwordHash")) and probe_db["OtpChains"].count_documents(
+        {"userId": uid_chained}) == 1
+
+    # 功能实现位于 MongoDbService.ReportUnchainedLegacyAccounts()（构造阶段执行）
+    marker = "只有口令哈希、没有链"
+    proc, text1 = restart(proc, "otp_p8_otp22_first.log")
+    hit_lines = [ln for ln in text1.splitlines() if marker in ln]
+    line1 = hit_lines[0] if len(hit_lines) == 1 else ""
+    check("I1 OTP-22 有未建链账号时启动日志点名它并给出 --rechain 命令（不误点已建链/无哈希账号）",
+          pre_ok and len(hit_lines) == 1 and "有 1 个账号" in line1
+          and "legacy_hash_only" in line1
+          and "hash_but_chained" not in line1 and "clean_no_hash" not in line1
+          and "--rechain --username legacy_hash_only" in text1
+          and "--rechain --username hash_but_chained" not in text1,
+          "pre_ok=%s lines=%r" % (pre_ok, hit_lines))
+
+    # 迁移完成态：给 legacy_hash_only 补链并移除旧哈希 → 再次启动不应出现该段
+    uid_legacy = (probe_db["Users"].find_one({"username": "legacy_hash_only"}) or {}).get("_id")
+    if uid_legacy is not None:
+        probe_db["OtpChains"].insert_one(make_chain_doc(str(uid_legacy), "legacy_hash_only"))
+        probe_db["Users"].update_one({"_id": uid_legacy}, {"$unset": {"passwordHash": ""}})
+
+    proc, text2 = restart(proc, "otp_p8_otp22_second.log")
+    check("I2 OTP-22 未迁移账号全部建链后，重启不再出现未建链点名段",
+          marker not in text2,
+          "still printed")
+    st_ch, _ = http_call(BASE, "POST", "/api/auth/login/challenge", {"username": "admin"})
+    check("I3 两次启动巡检均为只读旁路，服务正常就绪且挑战端点可用",
+          st_ch == 200, "HTTP %s" % st_ch)
+    return proc
+
+
 def main():
     probe_db = ProbeDb(DB)
     probe_db.drop_if_exists()
@@ -315,6 +431,7 @@ def main():
     try:
         require_backend_ready(BASE, proc)
         run(probe_db)
+        proc = run_otp22_startup_check(probe_db, proc)
     finally:
         stop_backend(proc)
         if "--keep" not in sys.argv:
