@@ -1,11 +1,13 @@
 # AuthBaseline
 
-**一套可本地部署、职责分离、全程可追责的口令认证基线系统。**
+**一套可本地部署、服务端不存口令、职责分离、全程可追责的认证基线系统。**
 
-AuthBaseline 是一套完整的口令认证参考实现，覆盖认证系统的完整生命周期：注册审核、
-登录、口令复杂度校验与哈希存储、失败锁定、会话票据、基于角色的访问控制（职责分离），
-以及基于哈希链的审计日志。后端为 ASP.NET Core（.NET 8）+ MongoDB，前端是 Vue 3
-的桌面形态应用，并可通过 Tauri v2 打包为 Windows 桌面软件。
+AuthBaseline 以**一次性口令（OTP）哈希链**取代传统的口令哈希存储与校验：口令明文只在
+客户端内存中用于派生链值，服务端只保存公开链状态（`r` / `v` / `k` / `generation` 等），
+既不存口令明文，也不存 `passwordHash`。在此基础上覆盖认证系统的完整生命周期：注册审核、
+OTP 链值登录与挑战签名、失败锁定、会话票据、敏感操作链值再确认、基于角色的访问控制
+（职责分离）、人脸第二因子与纯人脸登录，以及基于哈希链的审计日志。后端为 ASP.NET Core
+（.NET 8）+ MongoDB，前端是 Vue 3 的桌面形态应用，并可通过 Tauri v2 打包为 Windows 桌面软件。
 
 它适合作为新系统的认证起点，也可作为认证与审计安全设计的参考实现：全部能力都可
 在本机跑起来、可复算、可验证，不依赖任何外部服务。
@@ -23,9 +25,12 @@ AuthBaseline 是一套完整的口令认证参考实现，覆盖认证系统的�
 |------|------|
 | [`docs/guides/DESKTOP-README.md`](docs/guides/DESKTOP-README.md) | 桌面端使用与打包：Tauri v2 + Vue 3 + .NET sidecar，输出 Windows 安装包 |
 | [`docs/guides/EMAIL-VERIFY-README.md`](docs/guides/EMAIL-VERIFY-README.md) | 邮箱验证码：注册邮箱绑定、忘记密码重置 |
+| [`docs/design/OTP-HASHCHAIN-DESIGN.md`](docs/design/OTP-HASHCHAIN-DESIGN.md) | 一次性口令（哈希链）认证设计：链模型、挑战签名、续期与重建、威胁模型（权威设计文档） |
+| [`docs/reports/OTP-ACCEPTANCE.md`](docs/reports/OTP-ACCEPTANCE.md) | OTP 功能验证清单与自动化探针覆盖矩阵 |
+| [`docs/guides/OTP-VERIFICATION.md`](docs/guides/OTP-VERIFICATION.md) | OTP 独立复现指南：六步手工验证、通过标准与已知边界 |
 | [`docs/design/ROLE-SEPARATION-DESIGN.md`](docs/design/ROLE-SEPARATION-DESIGN.md) | 角色分离（职责分离）：管理用户与读取审计互斥 |
 | [`docs/design/AUDIT-UPGRADE-DESIGN.md`](docs/design/AUDIT-UPGRADE-DESIGN.md) | 审计追责设计：让所有安全事件可追溯 |
-| [`docs/design/TRANSPORT-STORAGE-SECURITY-DESIGN.md`](docs/design/TRANSPORT-STORAGE-SECURITY-DESIGN.md) | 传输与存储安全设计：TLS、票据哈希化、口令 pepper |
+| [`docs/design/TRANSPORT-STORAGE-SECURITY-DESIGN.md`](docs/design/TRANSPORT-STORAGE-SECURITY-DESIGN.md) | 传输与存储安全设计：TLS、票据哈希化、口令哈希与 pepper（注：其中口令哈希存储层为 OTP 之前的遗留方案，在线登录现由 OTP 哈希链接管） |
 | [`docs/design/ZOMBIE-ACCOUNT-GOVERNANCE-DESIGN.md`](docs/design/ZOMBIE-ACCOUNT-GOVERNANCE-DESIGN.md) | 沉睡账号治理：90 天自动冻结，可解冻、绝不删除 |
 | [`docs/design/FACE-AUTH-DESIGN.md`](docs/design/FACE-AUTH-DESIGN.md) | 人脸识别：账号级可选的登录第二因子（活体动作挑战、模板加密存储、fail-closed） |
 | [`docs/reports/AUDIT-VERIFY-REPORT.md`](docs/reports/AUDIT-VERIFY-REPORT.md) | 审计哈希链的独立复算与验证报告 |
@@ -36,8 +41,10 @@ AuthBaseline 是一套完整的口令认证参考实现，覆盖认证系统的�
 - 后端：ASP.NET Core Web API（.NET 8）—— 可用 Visual Studio 2022 或 .NET CLI 开发
 - 数据库：MongoDB（推荐搭配 MongoDB Compass 直接观察数据）
 - 前端：Vue 3（Composition API + Pinia + Vite），Tauri 封装的桌面软件形态 UI
-- 密码哈希：BCrypt
-- 人脸识别（**可选**的登录第二因子）：OpenCvSharp —— YuNet 人脸检测 + SFace 特征，动作挑战活体
+- 口令认证：一次性口令（OTP）哈希链（`PBKDF2-HMACSHA256` 派生链根 + `SHA-256` 逐格哈希）；
+  历史 BCrypt + pepper 哈希代码仅保留给 `--rechain` 存量迁移工具读取旧哈希
+- 人脸识别：OpenCvSharp —— 第二因子用 YuNet 检测 + SFace 特征与动作挑战活体；纯人脸登录（FaceId）
+  用 YuNet + ArcFace w600k_r50（512 维）+ SFace（128 维）**双模型 AND**（另内置 MiniFASNetV2 PAD）
 
 > 前端最初是原生 HTML + CSS + JavaScript 实现，后重构为 Vue 3 单文件组件应用，
 > 呈现为**桌面软件形态**（标题栏 / 侧边栏 / 状态栏 / 可拖拽对话框 / 任务栏）。
@@ -53,11 +60,14 @@ AuthBaseline/
 │   ├── Program.cs                # 服务注册、中间件、CORS、静态文件
 │   ├── appsettings.json          # MongoDB 连接字符串
 │   ├── Controllers/
-│   │   ├── AuthControllerBase.cs     # 共享基类：票据鉴权、权限守卫、锁定判定
-│   │   ├── AuthController.cs         # 登录 / 登出 / 传输层状态
-│   │   ├── AccountController.cs      # 注册 / 邮箱验证码 / 忘记密码 / 修改口令
-│   │   ├── UserAdminController.cs    # 审核 / 解锁 / 冻结 / 注销 / 建号 / 角色任免
-│   │   └── AuditController.cs        # 审计查询、分片、统计、哈希链校验
+│   │   ├── AuthControllerBase.cs     # 共享基类：票据鉴权、权限守卫、锁定判定、confirmToken 校验
+│   │   ├── AuthController.cs         # 登录（OTP 链值）/ 人脸第二因子 / 登出 / 传输层状态
+│   │   ├── OtpController.cs          # OTP 登录挑战 / 再确认换票 / 链余量查询
+│   │   ├── AccountController.cs      # 注册 / 邮箱验证码 / 忘记密码 / 修改口令 / 人脸 2FA 自助
+│   │   ├── FaceIdController.cs       # 纯人脸登录（FaceId）与模板自助
+│   │   ├── UserAdminController.cs    # 审核 / 解锁 / 冻结 / 注销 / 建号 / 角色任免 / 批量处置
+│   │   ├── AuditController.cs        # 审计查询、分片、统计、哈希链校验、SoD 归因
+│   │   └── HealthController.cs       # /api/health 运行状态与审计写入健康度
 │   ├── Models/
 │   │   ├── User.cs / Session.cs / EmailCode.cs
 │   │   ├── AuditLog.cs           # 审计实体 + 动作 / 结果 / 原因码收口
@@ -69,8 +79,11 @@ AuthBaseline/
 │   │   ├── AuditService.cs       # 审计写入、分片轮转、哈希链
 │   │   ├── AuditWriter.cs        # 审计写入的唯一出口（自动补齐来源 IP / UA）
 │   │   ├── SessionService.cs     # 会话票据签发 / 校验 / 吊销
-│   │   ├── PasswordHasher.cs     # 口令哈希唯一出口（pepper + BCrypt）
-│   │   ├── PepperProvider.cs     # 本机 pepper 的 DPAPI 存取（另有 PepperCli.cs）
+│   │   ├── PasswordHasher.cs     # 历史口令哈希校验（pepper + BCrypt，仅 --rechain 迁移读取旧哈希）
+│   │   ├── PepperProvider.cs     # 本机 pepper 的 DPAPI 存取（与在线登录已解耦；另有 PepperCli.cs）
+│   │   ├── Otp/                  # OTP 链核心：OtpVerifier（纯函数判定）/ OtpChainStore（CAS 核销与续期）/
+│   │   │                         # OtpChallengeKey（挑战签名密钥）/ OtpConfirmStore / OtpReconfirmThrottle / OtpRechainCli
+│   │   ├── FaceId/               # 纯人脸登录：双模型引擎封装、AND 判定（FaceIdDecision）、模板加密存储与 PAD
 │   │   ├── TicketHasher.cs       # 票据哈希（无盐 SHA-256 + Base64Url）
 │   │   ├── TimeGuard.cs          # 时钟护栏：墙钟 + 单调时钟双线判定
 │   │   ├── CertificateManager.cs # 本机私有 CA 与 leaf 证书
@@ -97,9 +110,9 @@ AuthBaseline/
 │       ├── components/           # 外壳与通用组件；auth/、users/、face/ 放表单与流程子组件
 │       └── views/                # 登录、仪表盘、账号口令、用户管理、审计日志
 ├── docs/                         # 设计、报告与指南
-│   ├── design/                   # 五份 *-DESIGN.md（角色分离 / 审计 / 传输存储 / 沉睡账号 / 人脸）
-│   ├── reports/                  # 审计链验证报告、代码质量报告
-│   └── guides/                   # 桌面端打包、邮箱验证码使用指南
+│   ├── design/                   # 六份 *-DESIGN.md（OTP 哈希链 / 角色分离 / 审计 / 传输存储 / 沉睡账号 / 人脸）
+│   ├── reports/                  # OTP 验证矩阵、审计链验证、FaceId 标定与代码质量报告
+│   └── guides/                   # 桌面端打包、邮箱验证码、OTP 独立复现指南
 ├── tools/                        # 验证与运维脚本（分类索引见 tools/README.md）
 └── README.md
 ```
@@ -177,32 +190,71 @@ npm run build     # 只出浏览器产物 → ../AuthServer/wwwroot
 
 ### 2. 密码复杂度要求
 
+口令在用户侧是派生链根的根秘密。注册、修改密码、重置密码与管理员建号时，复杂度仍**由服务端裁决**
+（不满足返回 400 `WEAK_PASSWORD` 并写审计）：
+
 - 至少 8 位
 - 同时包含大写字母、小写字母、数字
 
 示例合法密码：`Hello123`、`Admin123`、`Password1`
 
-### 3. 密码哈希存储
+### 3. 一次性口令（OTP）哈希链存储与登录
 
-- 用户密码通过 BCrypt 哈希后存入 MongoDB。
-- 数据库中只保存 `passwordHash`，不保存明文。
-- 当前实现为 pepper + BCrypt + 内嵌盐（`v2$` 前缀），旧格式哈希在登录时自动升级。
-  详见 [docs/design/TRANSPORT-STORAGE-SECURITY-DESIGN.md](docs/design/TRANSPORT-STORAGE-SECURITY-DESIGN.md)。
+服务端**不保存口令本身，也不保存口令哈希**。链状态存放在独立的 `OtpChains` 集合，
+每个账号一条记录，共 12 个字段（四组）：
+
+| 分组 | 字段 | 含义 |
+|---|---|---|
+| 身份 | `_id` / `userId` / `username` | 归属账号 |
+| 配方 | `r` / `algorithm` / `kdf` / `kdfIterations` | 公开盐种子（Base32）、链算法 `SHA256`、KDF `PBKDF2-HMACSHA256` 及迭代次数 |
+| 状态 | `v` / `k` / `length` | 当前验证基准、期望下标、链长 N（默认 1000） |
+| 账本 | `generation` / `createdAt` | 链代数（重建一次 +1）与创建时间 |
+
+- **链构造**：`x₀ = PBKDF2-HMACSHA256(PW, R, iterations, 32B)`，`xᵢ = SHA256(xᵢ₋₁)`（对 32 字节原值做哈希）。
+- **恒等式与验证**：当服务端期望下标为 `k` 时，`v = x_{k+1}`。客户端提交 `x_k`，服务端验
+  `SHA256(x_k) == v`；相等则通过 **CAS（比较并交换）原子推进**：`v` 变为已消费的 `x_k`、`k` 减 1。
+  安全性来自**从 `v` 反推不出 `x_k`**（单向哈希），而不是把 `v` 当成秘密。
+- **为什么链根必须用 PBKDF2 而非裸 SHA-256**：`v` 在库里明文可读，裸哈希会让拖库者以毫秒级成本
+  离线猜口令（N 次 SHA-256 即可验证一个候选口令）；PBKDF2 把每次猜测成本拉高数个数量级，
+  保证「拖库场景不劣于传统口令哈希」。
+- **两步登录协议**：
+  1. `POST /api/auth/login/challenge`（匿名，请求体 `{username}`）返回
+     `{challengeToken, proof, r, k, n, algorithm, kdf, iterations, expiresInSeconds}`（挑战默认 TTL 120 秒）。
+     对**不存在 / 无链 / 被冻结**的账号也返回形状完全相同的随机参数，防止被当作账号枚举接口。
+  2. 客户端**先验签再计算**：`proof = Base64Url(HMAC-SHA256(key, hex(SHA256(username))|r|k|n))`，
+     验签不通过本地拒绝；`k <= 0` 也在本地拒绝（防止把链根 `x₀` 发上网）。这道验签防的是
+     **「小数攻击」**（中间人篡改小 `k` 诱使客户端交出靠前的链格、再正向哈希补齐冒充登录），
+     由于补齐后提交的是真链格，**服务端无从分辨，只能由客户端验签拦截**。
+  3. `POST /api/auth/login` 提交 `{username, otpCode, challengeToken}`（**没有 `password` 字段**）。
+     挑战一次性核销、链值 CAS 核销，成功后签发 Bearer 会话票据（已录人脸第二因子则先返回
+     `FACE_REQUIRED` 与一次性人脸挑战，第二因子通过后才签票）。
+- **低余量静默续期**：`k ≤ N × 5%` 时随本次成功登录由客户端生成新盐与新链头（`{r, head}`）一并提交换新链，
+  用户无感；`k ≤ N × 1%` 触及告警线。`5%` / `1%` 只在 `OtpVerifier` 中定义，配置里没有同义旋钮。
+- **改密 / 重置密码 = 重建链**：用新口令和新盐重算整条链（`generation + 1`、`k` 回满），
+  这一步是「换口令」的全部内容；重建失败 ⇒ 数据库原封不动，旧口令照样可用。成功才清失败计数与锁定。
+  系统不提供 `otp/recover` 端点。
+- **客户端不存 `k`、不存任何秘密**：每次挑战由服务端下发当前 `k` 与参数，因此换电脑、多设备登录天然可用。
+- **历史遗留与恢复**：
+  - 存量「有 `passwordHash`、无链」账号用 `authserver.exe --rechain --username <u>` 迁移
+    （口令经环境变量 `AUTHBASELINE_RECHAIN_PASSWORD` 提供，迁移成功后移除 `passwordHash` 字段）。
+  - 已纯链账号链耗尽（`k=0`）：绑定了已验证邮箱的走「忘记密码」`reset-password` 重建链；
+    无邮箱账号可由本机管理员执行 `authserver.exe --rechain --username <u> --force` 重置。
+- 完整推导与威胁模型见 [docs/design/OTP-HASHCHAIN-DESIGN.md](docs/design/OTP-HASHCHAIN-DESIGN.md)。
 
 ### 4. 登录失败锁定
 
-- **3 分钟窗口内**输错 **3 次** 密码，账号状态变为 **锁定（Locked）**。
+- **3 分钟窗口内**累计 **3 次** 凭据失败（OTP 链值不匹配等），账号状态变为 **锁定（Locked）**。
 - 锁定持续 **3 分钟**。
-- **锁定期间即使输入正确密码，也拒绝登录**。
+- **锁定期间即使提交正确链值，也拒绝登录**。
 - 3 分钟后系统自动解锁；或管理员可手动解锁。
 
-关于"3 分钟窗口"的口径，有两点需要说清（它直接决定演示时的预期结果）：
+关于"3 分钟窗口"的口径，有两点需要说清（它直接决定边界测试的预期结果）：
 
 | 情形 | 结果 |
 |------|------|
 | 错 → 错 → 错（三次都落在窗口内） | 第 3 次即锁定 |
 | 错 → **等超过 3 分钟** → 错 | **不锁**：首个窗口已过期，计数归零，这一次是新窗口的第 1 次 |
-| 锁定期间再试（含正确密码） | 一律拒绝，且**不累加**失败计数 |
+| 锁定期间再试（含正确链值） | 一律拒绝，且**不累加**失败计数 |
 
 - 规则是「从**第一次失败**起算 3 分钟」：窗口内累计满 3 次即锁，窗口一过计数归零重来。
   因此计数**不是**终身累计 —— 慢慢试是试不出锁定的，连续爆破与稀疏尝试的判定结果不同。
@@ -218,8 +270,12 @@ npm run build     # 只出浏览器产物 → ../AuthServer/wwwroot
 
 ### 5. 修改密码
 
-- 登录后可在用户面板修改密码。
-- 修改成功后，旧密码立即失效，旧会话票据同时吊销。
+- 登录后可在用户面板修改密码。`POST /api/auth/change-password` 本身是**匿名接口**（不依赖会话票据），
+  凭「旧口令在本机算出的一格链值」（`oldOtpCode` + `oldChallengeToken`）证明旧口令知情；锁定、冻结、
+  待审核状态的账号一律拒绝改密。
+- 新口令复杂度由服务端校验；「新旧口令不得相同」由客户端判定（服务端不保留可与新明文比对的旧口令派生物）。
+- 修改成功即**重建 OTP 链**：旧口令算出的链格立即失效、新口令可用，失败计数与锁定清零，
+  并吊销该用户全部旧会话票据；重建失败则什么都不变。
 
 ### 6. 注销用户
 
@@ -236,7 +292,7 @@ npm run build     # 只出浏览器产物 → ../AuthServer/wwwroot
 - 处置方式是**冻结**（置 `Disabled`）而不是删除（**红线：绝不删除账号**），可由用户管理员
   通过 `/api/auth/unlock` 解冻。
 - **管理账号默认排除自动判定**，防止权力真空；命中时审计记 `DORMANT_PROTECTED_ROLE`。
-- 判定时间源走 `TimeGuard.WallNow()`，可在演示时通过修改系统时间验证。
+- 判定时间源走 `TimeGuard.WallNow()`，可通过调整系统时间复现验证。
 - 详见 [docs/design/ZOMBIE-ACCOUNT-GOVERNANCE-DESIGN.md](docs/design/ZOMBIE-ACCOUNT-GOVERNANCE-DESIGN.md)。
 
 ### 8. 审计日志
@@ -244,16 +300,17 @@ npm run build     # 只出浏览器产物 → ../AuthServer/wwwroot
 每个关键操作都会在 MongoDB 审计集合中记录：
 
 - `operatorId` / `operatorName`：操作者
-- `action`：动作（`Login` / `Register` / `Approve` / `Unlock` / `DeleteUser` / `ChangePassword` /
-  `FreezeUser` / `SetRole` / `AuditVerify` / `AuditAccessDenied` …）
-- `result`：结果（`Success` / `Failed`）
-- `reasonCode`：失败原因码（如 `WrongOldPassword` / `InvalidCredentials` / `AccountLocked` /
-  `PasswordReused` / `ClockAnomaly`），用于检索弱口令与口令猜测等事件
+- `action`：动作码（大写下划线格式，如 `LOGIN_SUCCESS` / `LOGIN_FAILED` / `REGISTER` / `APPROVE` /
+  `CHANGE_PASSWORD` / `RESET_PASSWORD` / `OTP_CONSUME` / `OTP_RECONFIRM` / `OTP_REBUILT` / `AUDIT_VERIFY` …）
+- `result`：结果（`成功` / `失败`）
+- `reasonCode`：失败原因码（如 `INVALID_CREDENTIALS` / `OTP_CHAIN_MISMATCH` / `ACCOUNT_LOCKED` /
+  `WEAK_PASSWORD` / `CLOCK_ANOMALY`）。对外提示文案统一（如用户不存在与链值错都回同一句错误提示，
+  防账号枚举），内部分因记审计：用户不存在记 `INVALID_CREDENTIALS`，链值不符记 `OTP_CHAIN_MISMATCH`。
 - `statusBefore` / `statusAfter`：操作前后的账号状态
 - `request` / `response`：请求与响应内容（已脱敏，不含口令）
 - `timestamp`：UTC 时间；`seq` / `selfHash` / `prevHash`：哈希链字段
 
-> **成败按动作分开记录**（如 `LoginSuccess` 与 `LoginFailed`），失败项必带 `reasonCode`。
+> **成败按动作分开记录**（如 `LOGIN_SUCCESS` 与 `LOGIN_FAILED`），失败项必带 `reasonCode`。
 > 审计写入属**旁路**：写不进去也绝不阻断登录、改密等主流程。
 >
 > ⚠️ 防篡改口径：这是**无密钥**的 SHA-256 链（非 HMAC），只保证「局部增删改会留下无法
@@ -286,15 +343,16 @@ npm run build     # 只出浏览器产物 → ../AuthServer/wwwroot
 
 | 人群 | 行为 |
 |------|------|
-| 已注册用户 | 可在「账号与口令」页自助选择**添加**人脸（需重新输入当前口令） |
+| 已注册用户 | 可在「账号与口令」页自助选择**添加**人脸（需先用当前口令派生链值完成再确认） |
 | 新注册用户 | 注册流程中**可以选择**是否导入人脸 |
 | 所有管理员 | 不添加人脸，也不受任何影响 |
 
-**两步登录**：口令通过后，若该账号已录人脸，`/api/auth/login` **不签发票据**，只返回
+**两步登录**：OTP 链值通过后，若该账号已录人脸，`/api/auth/login` **不签发票据**，只返回
 `FACE_REQUIRED` 与一次性挑战；人脸通过后才由同一出口签发票据。人脸响应里**没有**画面或特征 ——
 采集端在服务端（否则攻击者可直接 POST 一个伪造的特征向量进来）。
 
-- **活体动作挑战**：随机要求转头/抬头/低头，凭一次性挑战 token 完成，**用途绑定**（录入挑战不能拿去登录）。
+- **活体动作挑战**：随机要求向左或向右转头（动作池仅 `left` / `right`；抬头/低头因 pitch 基线受坐姿与
+  摄像头角度影响不稳定，已移除），凭一次性挑战 token 完成，**用途绑定**（录入挑战不能拿去登录）。
 - **识别画面（取景框）**：录入与刷脸时会显示实时画面 —— 画面由**服务端**采集、检测并画好框之后
   逐帧下发，前端不接触摄像头设备、也不上送任何画面或特征。取画面的门禁绑在**那张一次性挑战**上：
   过期 / 被消费 / 采集结束即失效，不是一条谁都能拉的常开摄像头流。
@@ -305,10 +363,13 @@ npm run build     # 只出浏览器产物 → ../AuthServer/wwwroot
 - **fail-closed**：已录人脸但本机引擎不可用 ⇒ **拒绝登录**（503 `FACE_ENGINE_UNAVAILABLE`），
   不会静默退回单因子 —— 否则"弄坏摄像头"会比"删模板"更廉价。恢复路径是管理员 `reset-face`
   （**两套人脸一起清**：第二因子的模板与纯人脸登录的模板，各留一条审计）。
-- **失败分流（A/B 组）**：欺骗类信号（比对不符、活体不过、挑战无效、口令错）**计入**锁定计数；
+- **失败分流（A/B 组）**：欺骗类信号（比对不符、活体不过、挑战无效）**计入**锁定计数；
   质量/配合类问题（未检测到人脸、画质太差、动作未完成）**不计次** ——
   用户不会被自己的摄像头误伤到锁号。规则钉在审计码上（`FaceCodes.IsCounted`），未登记码兜底计入。
-- **降级通道闸门**：录入与删除人脸都必须重新输入当前口令，口令错误按 A 组计次。
+- **敏感操作再确认闸门**：录入与删除人脸除了要求本人会话票据，还必须携带一次性确认凭据
+  `confirmToken` —— 客户端先用当前口令算出当前链格，调 `POST /api/auth/reconfirm` 换取。
+  确认凭据绑定 `userId` + 用途（`face-enroll` / `face-delete` 等）+ 目标，TTL 120 秒、**验前先删**；
+  再确认失败**不计入登录失败次数**，但按独立节流表限制（**5 次 / 5 分钟**，超限返回 429）。
 
 > ⚠️ 口径（不说满）：人脸模板是**可逆加密**存储，防的是"库文件被拿走"，
 > **防不了**"进程被注入或调试器附加"。
@@ -316,30 +377,30 @@ npm run build     # 只出浏览器产物 → ../AuthServer/wwwroot
 
 ### 11. 纯人脸登录（FaceId，**可选**的第二种登录方式）
 
-与上面第 10 节的「第二因子」是**两条独立链路**：第二因子是「口令 + 人脸」，这一节是
-「**用户名 + 人脸**」，全程没有口令参与。两者各自独立存储模板、各自一套特征模型，**可以同时启用**。
+与上面第 10 节的「第二因子」是**两条独立链路**：第二因子是「OTP 口令 + 人脸」，这一节是
+「**用户名 + 人脸**」，全程不需要口令参与。两者各自独立存储模板、各自一套特征模型，**可以同时启用**。
 同样**不录入就完全不影响使用**。
 
 | 项 | 说明 |
 |------|------|
-| 引擎 | YuNet（检测 640×480）+ ArcFace w600k_r50（512 维特征） |
-| 判定 | 余弦相似度 **≥ 0.30 通过**；`[0.25, 0.30)` 灰区（不签票、**不计失败**，提示改用口令）；`< 0.25` 计一次失败 |
-| 阈值来源 | LFW 正 3000 对 / 负 50000 对实测定档：0.30 ⇒ FAR 2e-5、TAR 98.30%（详见 [P3 报告](docs/reports/FACEID-P3-THRESHOLD-REPORT.md)） |
-| 模板 | 每人最多 3 张，AES-256-GCM 加密存**独立集合**；`modelId` 绑定引擎与权重 ⇒ 换模型后旧模板自动作废、如实告知 |
-| 计次 | 只对「明确不是本人」「活体不过」计次；**未录入 / 灰区 / 质量类 / 引擎类一律不计** |
+| 引擎 | YuNet（检测 640×480）+ **双识别模型**：ArcFace w600k_r50（512 维）+ SFace（128 维）；两条前向共用同一张 112×112 对齐图 |
+| 判定（AND） | **ArcFace ≥ 0.30 且 SFace ≥ 0.46** 才通过（两模型各对全部模板取 max 后相与）。主模型灰区 `[0.25, 0.30)` 判灰区（不签票、**不计次**）；**SFace 无灰区、只行使否决权** —— 主模型过而 SFace 不过则判不符并**计一次失败**，但 SFace 低分**绝不会把主模型灰区降级成计次** |
+| 阈值来源 | ArcFace 0.30 来自 LFW 正 3000 对 / 负 50000 对实测定档（详见 [P3 报告](docs/reports/FACEID-P3-THRESHOLD-REPORT.md)）；双模型标定与代价（AND TAR 95.87%，约 4% 本人可能被 SFace 否决计次）见 [SFace 标定报告](docs/reports/FACEID-SFACE-THRESHOLD-CALIBRATION.md) |
+| 模板 | 每人最多 3 张，一对模板含两路密文（AES-256-GCM，AAD 绑定 userId 与模型标识）存**独立集合** `FaceIdTemplates`；`modelId` 绑定引擎与权重指纹 ⇒ 换模型后旧模板自动作废、如实告知 |
+| 计次 | 只对「明确不是本人（含 SFace 否决）」「活体不过」计次；**未录入 / 灰区 / 质量类 / 引擎类一律不计** |
 
 - **登录顺序**：空用户名 → 用户不存在（与「人脸不像」**同码同话术**，不给枚举额外信号）→
   锁定/禁用（均在**采脸之前**拒绝）→ 采集识别 → 签票或计次。
 - **请求体只有用户名**：没有画面、没有特征，采集在服务端进程内完成 —— 与第二因子同一条边界，
   「伪造一个向量直接提交」这条路在类型层面就不存在。
-- **fail-closed**：已录人脸但引擎不可用 ⇒ 503 `FACEID_ENGINE_UNAVAILABLE`，不会静默退回口令登录。
-- **降级闸门**：录入与删除都必须重新输入当前口令，口令错误按失败计次。
+- **fail-closed**：已录人脸但引擎不可用 ⇒ 503 `FACEID_ENGINE_UNAVAILABLE`，不会静默退回其它登录方式。
+- **敏感操作再确认闸门**：录入与删除都必须携带 `confirmToken`（经 `/api/auth/reconfirm` 用当前链值换取，
+  用途 `faceid-enroll` / `faceid-delete`、绑本人与票据）；确认失败不计登录失败次数，走独立的再确认节流。
 
-> ⚠️ **活体判定默认关闭**。这不是遗漏：本模块要用「不同人种 / 明星各年龄段 / 双胞胎 / 特殊人群」的
-> **照片样本**做验收，而这些找不到真人，所以默认状态下**举着照片就能通过**。
-> 需要反欺骗时设 `AUTHBASELINE_FACEID_PAD_ENABLED=true`（内置 MiniFASNetV2，阈值 0.70）；
-> 多脸默认拒绝，测试照片时可设 `AUTHBASELINE_FACEID_ALLOW_MULTI_FACE=true` 放行并取最大框。
-> 界面上只显示「录入状态 / 最近录入 / 判定阈值」三项，**活体与多脸开关的真实状态请查启动日志**。
+> ⚠️ **活体判定默认关闭**（`PadEnabled=false`）。这意味着默认配置下**举着静态照片也可能通过**。
+> PAD 模型 MiniFASNetV2 已内置（阈值 0.70）：需要反欺骗时设 `AUTHBASELINE_FACEID_PAD_ENABLED=true`；
+> 多脸默认拒绝（`RejectMultipleFaces=true`），测试照片时可设 `AUTHBASELINE_FACEID_ALLOW_MULTI_FACE=true`
+> 放行并取最大框。活体与多脸开关的真实状态请查启动日志（启动日志会如实打印这两项配置）。
 
 > ⚠️ **口径**：LFW 3000 对上 acc@0.5 = **96.83%**、EER 1.87%、TAR@FAR=1e-4 = 97.93%。
 > 这些是**离线简单集**（正脸、光照正常）上的数字，**不是线上通过率**，更不是 PAD 或识别认证的结论。
@@ -354,7 +415,7 @@ npm run build     # 只出浏览器产物 → ../AuthServer/wwwroot
 
 | 命令 | 覆盖 | 说明 |
 |---|---|---|
-| `dotnet test AuthServer.Tests/AuthServer.Tests.csproj` | **210 项** | `TimeGuard`（锁定/窗口/拨钟边界）、`PasswordHasher`（`v2$` 红线、升级标记、脏数据）、`FacePose`，以及 FaceId 的纯逻辑：`FaceIdDecision`（阈值 = 通过线的三途边界）、`FaceIdQuality`（闸门顺序）、`FaceIdCodes`（计次分流）、`FaceIdOptions`（默认值与覆盖）、活体分数边界。不连库、不碰摄像头 |
+| `dotnet test AuthServer.Tests/AuthServer.Tests.csproj` | **330 项** | `TimeGuard`（锁定/窗口/拨钟边界）、OTP 纯逻辑（`OtpVerifier` 链推导与 5%/1% 契约、`OtpChallengeKey`/`OtpChallengeStore` 挑战签名与 TTL、`OtpConfirmStore` 用途绑定、`OtpReconfirmThrottle` 节流与过期回收、`OtpOptions`）、`PasswordHasher`（遗留格式纯逻辑）、`FacePose`，以及 FaceId 纯逻辑（`FaceIdDecision` 双模型 AND 与灰区边界、`FaceIdQuality`、`FaceIdCodes`、`FaceIdOptions`、Stub 引擎与活体）。不连库、不碰摄像头 |
 | `cd AuthClient && npm run lint` | 0 error / 0 warning | 只开"真 bug 类"规则 |
 | `python tools/privacy_scan.py --no-history --gate` | 新增命中 0 | 只对 `tools/privacy_baseline.json` 之外的新增命中失败 |
 | `python tools/face_fixture_check.py AuthServer/bin/Debug/net8.0/AuthServer.exe` | 每个 fixture 一条 | 重放录制画面，比对 `passed` / `businessCode`（需先录，见下） |
@@ -392,7 +453,7 @@ python tools/face_fixture_check.py AuthServer/bin/Debug/net8.0/AuthServer.exe
 | 步骤 | 操作 | 预期结果 |
 |------|------|----------|
 | 1 | 注册重复用户名 `alice` | 拒绝，提示“用户名已存在” |
-| 2 | 使用错误旧密码修改密码 | 拒绝，提示“旧密码错误” |
+| 2 | 使用错误旧口令派生的链值修改密码 | 拒绝（401 统一提示），旧链不变、新口令同样无法登录 |
 | 3 | 输入空用户名/空密码 | 拒绝，提示字段不能为空 |
 | 4 | 注册密码 `123` | 拒绝，提示密码复杂度不足 |
 
@@ -416,11 +477,11 @@ python tools/face_fixture_check.py AuthServer/bin/Debug/net8.0/AuthServer.exe
 | 3 | 用户管理员点「解除冻结」 | 恢复 `Enabled`，可正常登录 |
 | 4 | 对比管理账号 | 不参与自动判定，审计记 `DORMANT_PROTECTED_ROLE` |
 
-> 更多自动化验证脚本见 `tools/`：角色分离（`role_separation_test.py`）、
-> 时间回拨（`lockout_clock_probe.py`）、票据哈希化（`ticket_hash_probe.py`）、
-> 口令 pepper（`pepper_probe.py`）、沉睡账号（`dormant_account_probe.py`）、
-> 用户管理批量处置（`batch_action_probe.py`）、
-> 审计链独立复算（`verify_chain_independent.py`）。
+> 更多自动化验证脚本见 `tools/`：OTP 链登录与续期（`otp_p2_probe.py` 等 `otp_p*` 系列）、
+> 挑战签名防小数攻击（`otp_challenge_proof_probe.py`）、OTP 再确认与链重建（`otp_p6_probe.py` / `otp_p8_probe.py`）、
+> 角色分离（`role_separation_test.py`）、时间回拨（`lockout_clock_probe.py`）、票据哈希化（`ticket_hash_probe.py`）、
+> 口令 pepper 与遗留迁移（`pepper_probe.py`）、沉睡账号（`dormant_account_probe.py`）、
+> 用户管理批量处置（`batch_action_probe.py`）、审计链独立复算（`verify_chain_independent.py`）。
 > 完整清单与分类索引见 [`tools/README.md`](tools/README.md)。
 
 ## 八、数据库状态观察
@@ -428,12 +489,15 @@ python tools/face_fixture_check.py AuthServer/bin/Debug/net8.0/AuthServer.exe
 打开 MongoDB Compass，查看 `AuthBaselineDb` 数据库：
 
 - `Users` 集合：观察 `status`、`failedLoginAttempts`、`lockoutEnd` 字段变化，
-  以及沉睡治理用到的 `lastLoginAt` / `dormantFrozenAt`。
+  以及沉睡治理用到的 `lastLoginAt` / `dormantFrozenAt`。**这里看不到 `passwordHash` 字段**
+  （纯链账号不存在该字段；口令链状态单独存于 `OtpChains`）。
+- `OtpChains` 集合：OTP 哈希链状态（`r` / `v` / `k` / `length` / `generation` 等 12 个字段，均不含口令明文，也无法由 `v` 反推出当前链格）。
 - `AuditLogs_yyyyMM` 集合：按月分片的审计日志，观察每次操作的状态流转证据。
 - `AuditChainHeads` 集合：哈希链的头部锚点。
 - `Sessions` 集合：会话票据（**只存哈希**，看不到明文票据）。
 - `EmailCodes` 集合：邮箱验证码（带有效期与使用标记）。
-- `FaceTemplates` 集合：人脸特征模板（**密文**，含 nonce / tag / 维度；明文特征只在本机内存中短暂存在）。
+- `FaceTemplates` 集合：人脸第二因子特征模板（**密文**，含 nonce / tag / 维度；明文特征只在本机内存中短暂存在）。
+- `FaceIdTemplates` 集合：纯人脸登录双模型模板（每张模板含 ArcFace 密文 `cipher` 与 SFace 密文 `cipher2`）。
 
 典型的状态流转链：
 
@@ -446,21 +510,23 @@ python tools/face_fixture_check.py AuthServer/bin/Debug/net8.0/AuthServer.exe
 
 ## 九、接口清单
 
-> 下表为后端当前实际暴露的全部接口（共 **28** 个）。
+> 下表为后端当前实际暴露的全部接口（共 **37** 个，与各控制器 `[Http*]` 路由一一对应）。
 > 鉴权自「角色分离」改造起改为**服务端签发的 Bearer 票据**（`Authorization: Bearer <ticket>`），
 > 不再使用早期的 `?adminUsername=xxx` 由客户端自证身份的方式。
 > 鉴权失败会写入一条 `AUDIT_ACCESS_DENIED` 事件，使越权尝试可追溯。
 >
-> 控制器按业务域拆分（`AuthController` / `AccountController` / `UserAdminController` /
-> `AuditController` / `FaceIdController`，共享基类 `AuthControllerBase`），但**路由路径一字未变** ——
-> 拆分只动文件边界，不动对外契约。
+> 控制器按业务域拆分（`AuthController` / `OtpController` / `AccountController` / `UserAdminController` /
+> `AuditController` / `FaceIdController` / `HealthController`，共享基类 `AuthControllerBase`）。
 
-### 1. 认证与传输（`api/auth`）
+### 1. 认证、OTP 链与传输（`api/auth`）
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |------|------|------|------|
-| POST | `/api/auth/login` | 匿名 | 用户登录，成功返回会话票据。**若该账号已录入人脸，此处不签发票据**，改为返回 `FACE_REQUIRED` 与一次性挑战 |
-| POST | `/api/auth/login/face` | 匿名（凭挑战） | 人脸第二因子：请求体只有一次性挑战 token，**不含画面或特征**（采集在服务端完成），通过后才签发票据 |
+| POST | `/api/auth/login` | 匿名（凭链格与挑战） | 提交 `{username, otpCode, challengeToken}`（**不含口令明文**），服务端验 `SHA256(otpCode) == v` 并 CAS 推进链。成功返回会话票据；**若该账号已录入人脸第二因子，此处不签发票据**，改为返回 `FACE_REQUIRED` 与一次性人脸挑战 |
+| POST | `/api/auth/login/challenge` | 匿名 | OTP 登录第一步：下发 `{challengeToken, proof, r, k, n, algorithm, kdf, iterations, expiresInSeconds}`（TTL 默认 120s）。对不存在 / 无链 / 冻结账号也返回同形状随机参数（防枚举）；客户端须**先验 `proof`（HMAC-SHA256）且确认 `k>0`** 才计算链格 |
+| POST | `/api/auth/reconfirm` | 需票据 + 当前链格 | 敏感操作再确认：提交 `{purpose, target, otpCode}` 核销一格链值，换取一次性确认凭据 `confirmToken`（绑 `userId` + 用途 + 目标，TTL 120s）。再确认失败**不进登录失败计数**，但独立按 **5 次 / 5 分钟**节流（超限 429） |
+| GET | `/api/auth/otp/status` | 需票据 | 查询自己的 OTP 链状态（`enabled` / `enrolled` / `remaining` 剩余格数等） |
+| POST | `/api/auth/login/face` | 匿名（凭人脸挑战） | 人脸第二因子：请求体只有一次性挑战 token，**不含画面或特征**（采集在服务端完成），通过后才签发票据 |
 | POST | `/api/auth/logout` | 需票据 | 注销当前会话（吊销票据） |
 | GET | `/api/auth/transport` | 匿名 | 传输层状态：当前链路是否加密（TLS）、证书主题与到期日。**刻意不做鉴权** —— 状态栏在登录页就要显示，且内容属于公钥信息 |
 
@@ -468,36 +534,38 @@ python tools/face_fixture_check.py AuthServer/bin/Debug/net8.0/AuthServer.exe
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |------|------|------|------|
-| POST | `/api/auth/register` | 匿名 | 用户注册（校验邮箱验证码，创建后状态为待审核） |
+| POST | `/api/auth/register` | 匿名 | 用户注册（校验复杂度与邮箱验证码，服务端以初始口令建链；创建后状态为待审核） |
 | POST | `/api/auth/send-email-code` | 匿名 | 发送邮箱验证码（注册与重置口令共用）；对不存在的邮箱返回与真实发信**逐字一致**的响应，防账号枚举 |
-| POST | `/api/auth/reset-password` | 匿名（凭验证码） | 忘记密码：校验邮箱验证码后直接设置新口令 |
-| POST | `/api/auth/change-password` | 需票据 | 修改自己的口令；新旧口令不得相同 |
+| POST | `/api/auth/reset-password` | 匿名（凭邮箱验证码） | 忘记密码：校验邮箱验证码、账号邮箱匹配及状态闸门后，**用新口令重建 OTP 链**并清零失败计数/锁定（不签发会话票据；锁定/冻结/待审核账号拒绝重置） |
+| POST | `/api/auth/change-password` | 匿名（凭旧链格） | 修改口令：凭旧口令派生的 `oldOtpCode` + `oldChallengeToken` 证明旧口令知情，服务端以新口令**重建链**、清锁定并吊销全部旧票据；「新旧口令不同」由客户端判定 |
 
 ### 3. 人脸识别（`api/auth`）—— 全部为**可选**能力
 
 > 人脸是**账号级可选**的登录第二因子。**不录入人脸的账号（含全部管理员）行为与改造前逐字一致**，
-> 照常用口令登录。下面 4 条自助接口都需要票据；其中**录入、删除都必须重新输入当前口令**作为降级通道闸门。
+> 照常凭 OTP 口令登录。下面 4 条自助接口都需要本人票据；其中**录入与删除**除票据外还必须携带
+> 一次性 `confirmToken`（先经 `/api/auth/reconfirm` 用当前链格换取，服务端核销时才消费）。
 > 最后一条（识别画面）是**匿名**的例外，它的凭据是一张一次性挑战，不是票据。
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |------|------|------|------|
 | GET | `/api/auth/face` | 需票据 | 查询自己的人脸状态（是否已录、模板数、引擎是否就绪）。**只读，不写审计** |
-| POST | `/api/auth/face/enroll` | 需票据 + 口令 | 录入人脸第一步：校验当前口令后签发**一次性**录入挑战 |
+| POST | `/api/auth/face/enroll` | 需票据 + confirmToken | 录入人脸第一步：校验 `confirmToken`（用途 `face-enroll`，绑本人）后签发**一次性**录入挑战 |
 | POST | `/api/auth/face/enroll/complete` | 需票据（凭挑战） | 录入人脸第二步：凭挑战完成采集与入库；挑战**用途绑定**，不可挪用于登录 |
-| POST | `/api/auth/face/delete` | 需票据 + 口令 | 删除自己的人脸模板（**真删**，不留可复原数据） |
+| POST | `/api/auth/face/delete` | 需票据 + confirmToken | 删除自己的人脸模板（用途 `face-delete` 的确认凭据；**真删**，不留可复原数据） |
 | GET | `/api/auth/face/preview` | 匿名（凭一次性挑战） | 识别画面：返回一帧**由服务端采集、检测并画好框**的 JPEG（状态随 `X-Face-State` / `X-Face-Score` 响应头下发）。门禁绑在挑战上 —— token 过期 / 被消费 / 采集结束即失效；**只出图像，不下发关键点坐标** |
 
 ### 4. 纯人脸登录（`api/faceid`）—— 可选的**第二种登录方式**
 
 > 与上一节的第二因子**完全独立**（不同集合、不同特征模型、不同控制器），可同时启用。
-> 前 3 条自助接口需要票据，其中**录入与删除都必须重新输入当前口令**；最后一条是**匿名**的登录接口。
+> 前 3 条自助接口需要票据，其中**录入与删除都必须携带 `confirmToken`**（经 `/api/auth/reconfirm` 用当前链格换取）；
+> 最后一条是**匿名**的登录接口。
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |------|------|------|------|
-| GET | `/api/faceid/status` | 需票据 | 查询自己的录入状态（模板数 / 可用数 / 模型身份 / 判定阈值）。**只读，不写审计** |
-| POST | `/api/faceid/enroll` | 需票据 + 口令 | 录入：校验当前口令后**单步**采集（本模块无动作挑战），取第一张过闸门的帧入库 |
-| POST | `/api/faceid/delete` | 需票据 + 口令 | 删除自己的人脸模板（**真删**，不留可复原数据） |
-| POST | `/api/faceid/login` | **匿名** | 用户名 + 人脸登录。请求体 `{"username": "..."}`，**不含画面或特征**；失败时回传 `similarity` 便于判断是光线还是脸不对 |
+| GET | `/api/faceid/status` | 需票据 | 查询自己的录入状态（模板数 / 可用数 / 模型身份 / 双模型判定阈值）。**只读，不写审计** |
+| POST | `/api/faceid/enroll` | 需票据 + confirmToken | 录入：校验 `confirmToken`（用途 `faceid-enroll`）后**单步**采集（本模块无动作挑战），取第一张过闸门的帧入库 |
+| POST | `/api/faceid/delete` | 需票据 + confirmToken | 删除自己的人脸模板（用途 `faceid-delete` 的确认凭据；**真删**，不留可复原数据） |
+| POST | `/api/faceid/login` | **匿名** | 用户名 + 人脸登录（ArcFace 与 SFace **双模型 AND**）。请求体 `{"username": "..."}`，**不含画面或特征**；失败时回传相似度便于判断是光线还是脸不对 |
 
 ### 5. 用户管理（`api/auth`）
 
@@ -508,11 +576,11 @@ python tools/face_fixture_check.py AuthServer/bin/Debug/net8.0/AuthServer.exe
 | POST | `/api/auth/approve` | 用户管理员 | 审核通过待审核用户 |
 | POST | `/api/auth/unlock` | 用户管理员 | 手动解锁被锁定的账号，也用于**解除冻结**（`Disabled → Enabled`） |
 | POST | `/api/auth/freeze-user` | 用户管理员 | 冻结沉睡账号（置 `Disabled`），**可解冻、绝不删除** |
-| POST | `/api/auth/delete-user` | 用户管理员 | 注销普通用户（管理员账号不可被注销） |
-| POST | `/api/auth/create-account` | 管理员 | 创建**普通用户 / 用户管理员 / 审计管理员**（不可建 `Admin`）；**邮箱可选**，需二次校验操作者口令 |
-| POST | `/api/auth/set-role` | 管理员 | 任免用户角色（含 AuditAdmin），需二次校验操作者口令 |
+| POST | `/api/auth/delete-user` | 用户管理员 | 注销账号（按 `CanBeManagedBy` 判定处置范围：Admin 可注销除自己外的任意账号，UserAdmin 只能注销 User/UserAdmin；**不能注销自己**） |
+| POST | `/api/auth/create-account` | 管理员 + confirmToken | 创建**普通用户 / 用户管理员 / 审计管理员**（不可建 `Admin`）；**邮箱可选**，`confirmToken` 签发给操作者且 `target` 绑定新用户名（用途 `create-account`） |
+| POST | `/api/auth/set-role` | 管理员 + confirmToken | 任免用户角色（含 AuditAdmin），需携带用途 `set-role`、`target` 为目标用户名的 `confirmToken` |
 | POST | `/api/auth/reset-face` | 用户管理员 | 重置指定账号的**两套人脸**（第二因子模板 + 纯人脸登录模板），用于本人丢失人脸后的恢复；两条链路各写一条审计（`FACE_TEMPLATE_RESET` / `FACEID_TEMPLATE_RESET`）；复用既有 `CanBeManagedBy` 授权出口（含自我豁免） |
-| POST | `/api/auth/batch` | 用户管理员 | **批量处置**：`action` ∈ `approve / unlock / freeze / delete / reset-face / set-role`，`usernames` 为目标列表（上限 **200**）。内部**逐条调用上方单条入口**，因此权限、自我豁免、审计语义与单条完全一致；**部分成功是正常结果**，逐条返回 `success / code / message`。业务码：全部处理完 `OK`、有成功有失败 `BATCH_PARTIAL`、一个都没处理 `BATCH_ALL_FAILED`（400）。逐条判定不整批放行，`set-role` 仍要求操作者口令且仅 `Admin` 可用 |
+| POST | `/api/auth/batch` | 用户管理员 | **批量处置**：`action` ∈ `approve / unlock / freeze / delete / reset-face / set-role`，`usernames` 为目标列表（上限 **200**）。内部**循环调用上方单条入口**，因此权限、自我豁免、审计语义与单条完全一致；**部分成功是正常结果**，逐条返回 `success / code / message`。业务码：全部处理完 `OK`、有成功有失败 `BATCH_PARTIAL`、一个都没处理 `BATCH_ALL_FAILED`（400）。`set-role` 仅 `Admin` 可用，且通过 `confirmTokens`（目标用户名 → 各自确认凭据的字典）为每个目标单独提供 `confirmToken` |
 
 ### 6. 审计日志
 
@@ -528,7 +596,13 @@ python tools/face_fixture_check.py AuthServer/bin/Debug/net8.0/AuthServer.exe
 > ⚠️ **审计域没有任何写接口**。控制器只暴露上述 6 个 GET（其中 `sod` 是只读推导，不写库），后端不存在删除或修改审计
 > 日志的路径；界面上的「重置筛选」只是清空查询条件，与日志本体无关。
 
-### 7. 角色与权限模型
+### 7. 健康检查（`api/health`）
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|------|------|------|------|
+| GET | `/api/health` | 匿名 | 服务与审计写入健康度：返回 `status`（`ok` / `degraded`）、累计审计写入失败数 `auditWriteFailures` 与最近失败时间。用于把「审计旁路静默失败」变成可探测信号 |
+
+### 8. 角色与权限模型
 
 角色为**互斥枚举**，避免出现非法权限组合：
 
@@ -558,7 +632,9 @@ python tools/face_fixture_check.py AuthServer/bin/Debug/net8.0/AuthServer.exe
 - 锁定期同时记录墙钟与单调时钟（`Environment.TickCount64`），偏离超过容差时以单调时钟
   为准并写 `CLOCK_ANOMALY` —— 回拨系统时间这条最廉价的绕过路径被堵死且留痕
   （口径：堵死且留痕，不是「不可绕过」）。
-- 口令哈希使用 BCrypt（自适应成本，抗彩虹表），外层再叠 pepper（存于本机 DPAPI 保护的文件）。
+- 口令不以任何形式落库：登录与再确认提交的是哈希链上的一格一次性值，服务端只存公开链状态（`r`/`v`/`k` 等），
+  链根经 PBKDF2-HMACSHA256 派生以抵御拖库后的离线爆破。历史 BCrypt+pepper 代码仅用于 `--rechain` 迁移工具
+  校验遗留 `passwordHash`（pepper 存于本机 DPAPI 保护的文件，已与在线登录解耦）。
 - 响应使用统一格式 `{ success, code, message, data }`，前端易于处理。
 - 审计日志写入做了异常兜底：日志记录失败不会阻断注册/登录等主流程。
 - 数据库中的会话票据只保存哈希（无盐 SHA-256 + Base64Url），明文票据仅在签发时返回一次。
@@ -629,7 +705,7 @@ python tools/face_fixture_check.py AuthServer/bin/Debug/net8.0/AuthServer.exe
 | 未审核账号登录 | 401，`PENDING_APPROVAL` |
 | 管理员登录 / 审核通过 | 200，状态转 `Enabled` |
 | 连续 3 次错误密码 | 401，锁定并写入 `lockoutEnd` |
-| **锁定期间输入正确密码** | 401，`ACCOUNT_LOCKED`（核心要求达成） |
+| **锁定期间提交正确凭据** | 401，`ACCOUNT_LOCKED`（锁定优先于凭据校验） |
 | 管理员解锁 | 200，`Locked → Enabled`，失败次数清零 |
 | 修改密码 | 200，旧密码立即失效 |
 | 审计日志落库 | 含 `statusBefore/After`、`operatorId`、时间戳 |
